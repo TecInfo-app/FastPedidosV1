@@ -1295,7 +1295,25 @@
         🗑️
       </div>
       <h3 id="confirm-modal-title" class="text-base font-black text-slate-900 mb-1.5">Excluir Item?</h3>
-      <p id="confirm-modal-desc" class="text-xs text-slate-500 font-medium mb-5">Esta ação não poderá ser desfeita.</p>
+      <p id="confirm-modal-desc" class="text-xs text-slate-500 font-medium mb-4">Esta ação não poderá ser desfeita.</p>
+
+      <div id="confirm-modal-extra-box" class="hidden mb-4 p-3 rounded-2xl bg-indigo-50/90 border border-indigo-200 text-left space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <span id="confirm-modal-extra-info" class="text-[11px] font-bold text-indigo-950 truncate"></span>
+          <span id="confirm-modal-backup-badge" class="hidden text-[10px] font-black text-emerald-700 bg-emerald-100 border border-emerald-200 px-2 py-0.5 rounded-full shrink-0">✓ Backup salvo</span>
+        </div>
+        <button
+          type="button"
+          id="confirm-modal-extra-btn"
+          onclick="executeConfirmExtraAction()"
+          class="w-full py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 active:scale-98 text-white text-xs font-extrabold rounded-xl shadow-xs flex items-center justify-center gap-2 transition cursor-pointer">
+          <span>💾 Fazer Backup Antes (.json)</span>
+        </button>
+        <label class="flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer select-none">
+          <input type="checkbox" id="confirm-modal-auto-backup-check" class="w-3.5 h-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer">
+          <span>Baixar backup automaticamente ao excluir</span>
+        </label>
+      </div>
       
       <div class="flex items-center gap-2.5">
         <button 
@@ -3313,8 +3331,11 @@
 
     // --- CONFIRMAÇÃO UNIVERSAL (SUBSTITUI WINDOW.CONFIRM NO IFRAME) ---
     let pendingConfirmAction = null;
+    let pendingConfirmExtraAction = null;
+    let pendingConfirmAutoBackupAction = null;
+    let backupAlreadyDoneInModal = false;
 
-    function showConfirmModal(title, description, onConfirm, isDanger = true) {
+    function showConfirmModal(title, description, onConfirm, isDanger = true, options = null) {
       // Retira o foco de qualquer input ativo para evitar sobreposição ou teclado
       if (document.activeElement && typeof document.activeElement.blur === 'function') {
         document.activeElement.blur();
@@ -3324,6 +3345,11 @@
       const titleEl = document.getElementById('confirm-modal-title');
       const descEl = document.getElementById('confirm-modal-desc');
       const okBtn = document.getElementById('confirm-modal-ok-btn');
+      const extraBox = document.getElementById('confirm-modal-extra-box');
+      const extraInfo = document.getElementById('confirm-modal-extra-info');
+      const extraBtn = document.getElementById('confirm-modal-extra-btn');
+      const backupBadge = document.getElementById('confirm-modal-backup-badge');
+      const autoCheck = document.getElementById('confirm-modal-auto-backup-check');
       if (!modal) return;
 
       if (titleEl) titleEl.innerText = title || 'Confirmar Exclusão';
@@ -3332,22 +3358,66 @@
         okBtn.className = isDanger 
           ? 'flex-1 py-2.5 bg-red-600 hover:bg-red-700 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer'
           : 'flex-1 py-2.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold rounded-xl shadow-xs transition cursor-pointer';
-        okBtn.innerText = isDanger ? 'Sim, Excluir' : 'Confirmar';
+        okBtn.innerText = (options && options.confirmLabel) ? options.confirmLabel : (isDanger ? 'Sim, Excluir' : 'Confirmar');
+      }
+
+      backupAlreadyDoneInModal = false;
+      pendingConfirmExtraAction = (options && typeof options.onExtraAction === 'function') ? options.onExtraAction : null;
+      pendingConfirmAutoBackupAction = (options && typeof options.onAutoBackup === 'function') ? options.onAutoBackup : null;
+
+      if (extraBox) {
+        if (options && options.showBackupBox) {
+          extraBox.classList.remove('hidden');
+          if (extraInfo) extraInfo.innerText = options.extraInfo || '';
+          if (backupBadge) backupBadge.classList.add('hidden');
+          if (autoCheck) autoCheck.checked = false;
+          if (extraBtn) {
+            extraBtn.className = 'w-full py-2.5 px-3 bg-indigo-600 hover:bg-indigo-700 active:scale-98 text-white text-xs font-extrabold rounded-xl shadow-xs flex items-center justify-center gap-2 transition cursor-pointer';
+            extraBtn.innerHTML = `<span>${options.extraBtnLabel || '💾 Fazer Backup Antes (.json)'}</span>`;
+          }
+        } else {
+          extraBox.classList.add('hidden');
+        }
       }
 
       pendingConfirmAction = onConfirm;
       modal.classList.remove('hidden');
     }
 
+    function executeConfirmExtraAction() {
+      if (typeof pendingConfirmExtraAction === 'function') {
+        const result = pendingConfirmExtraAction();
+        if (result !== false) {
+          backupAlreadyDoneInModal = true;
+          const badge = document.getElementById('confirm-modal-backup-badge');
+          const extraBtn = document.getElementById('confirm-modal-extra-btn');
+          if (badge) badge.classList.remove('hidden');
+          if (extraBtn) {
+            extraBtn.className = 'w-full py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white text-xs font-extrabold rounded-xl shadow-xs flex items-center justify-center gap-2 transition cursor-pointer';
+            extraBtn.innerHTML = '<span>✓ Backup Baixado! (Baixar Novamente)</span>';
+          }
+        }
+      }
+    }
+
     function closeConfirmModal() {
       const modal = document.getElementById('modal-confirm-action');
       if (modal) modal.classList.add('hidden');
       pendingConfirmAction = null;
+      pendingConfirmExtraAction = null;
+      pendingConfirmAutoBackupAction = null;
+      backupAlreadyDoneInModal = false;
     }
 
     function executeConfirmCallback() {
+      const autoCheck = document.getElementById('confirm-modal-auto-backup-check');
+      const shouldAutoBackup = Boolean(autoCheck && autoCheck.checked && !backupAlreadyDoneInModal && typeof pendingConfirmAutoBackupAction === 'function');
+      const autoBackupFn = pendingConfirmAutoBackupAction;
       const action = pendingConfirmAction;
       closeConfirmModal();
+      if (shouldAutoBackup) {
+        try { autoBackupFn(); } catch (e) { console.warn('Erro no backup automático:', e); }
+      }
       if (typeof action === 'function') {
         action();
       }
@@ -7230,6 +7300,8 @@
         showToast('Aviso', 'A planilha de motoboys já está vazia.', 'info');
         return;
       }
+      const totalEntregas = motoboyOrders.length;
+      const totalTaxas = motoboyOrders.reduce((acc, o) => acc + (Number(o.deliveryFee) || 0), 0);
       showConfirmModal(
         'Fechar o Dia dos Motoboys?',
         'Deseja fechar o dia e limpar a planilha? Isso salvará os pedidos de hoje no histórico e deixará a tela limpa para um novo dia.',
@@ -7263,6 +7335,14 @@
           saveMotoboyOrders(true); // skip redundant cloud write
           
           showToast('Dia Fechado', 'A planilha foi limpa e o histórico do dia foi salvo.', 'success');
+        },
+        true,
+        {
+          showBackupBox: true,
+          extraInfo: `${totalEntregas} ${totalEntregas === 1 ? 'pedido' : 'pedidos'} • Total: ${formatCurrency(totalTaxas)}`,
+          extraBtnLabel: '💾 Fazer Backup Antes (.json)',
+          onExtraAction: () => exportMotoboyOrdersBackup(),
+          onAutoBackup: () => exportMotoboyOrdersBackup()
         }
       );
     }
@@ -7270,7 +7350,7 @@
     function exportMotoboyOrdersBackup() {
       if (!motoboyOrders || motoboyOrders.length === 0) {
         showToast('Aviso', 'Não há pedidos na planilha para exportar.', 'info');
-        return;
+        return false;
       }
       const dataStr = JSON.stringify(motoboyOrders, null, 2);
       const blob = new Blob([dataStr], { type: 'application/json' });
@@ -7284,6 +7364,7 @@
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
       showToast('Backup Exportado', 'O arquivo de backup foi baixado com sucesso.', 'success');
+      return true;
     }
 
     function importMotoboyOrdersBackup(event) {
