@@ -717,6 +717,77 @@
       return '';
     }
 
+    const KDS_STATUS_RANK = {
+      novo: 1,
+      confirmado: 2,
+      preparando: 3,
+      pronto: 4,
+      despachado: 5,
+      concluido: 6,
+      cancelado: 7
+    };
+
+    function isSameOrderRecord(a, b) {
+      if (!a || !b) return false;
+      const aIf = a.ifoodOrderId ? String(a.ifoodOrderId).trim().toLowerCase() : '';
+      const bIf = b.ifoodOrderId ? String(b.ifoodOrderId).trim().toLowerCase() : '';
+      if (aIf && bIf && aIf === bIf) return true;
+      const aId = a.id ? String(a.id).trim().toUpperCase() : '';
+      const bId = b.id ? String(b.id).trim().toUpperCase() : '';
+      if (aId && bId && aId === bId) return true;
+      const aDisp = a.displayId ? String(a.displayId).trim().replace(/^0+/, '') : '';
+      const bDisp = b.displayId ? String(b.displayId).trim().replace(/^0+/, '') : '';
+      if (aDisp && bDisp && aDisp === bDisp) return true;
+      return false;
+    }
+
+    function normalizeStoreNameFromStoresList(ord) {
+      if (!ord || !Array.isArray(storesList) || storesList.length === 0) return;
+      let matchedStore = null;
+      if (ord.merchantId) {
+        const cleanMid = String(ord.merchantId).trim().toLowerCase();
+        matchedStore = storesList.find(s => s.merchantId && (s.merchantId.toLowerCase().includes(cleanMid) || cleanMid.includes(s.merchantId.toLowerCase())));
+      }
+      if (!matchedStore && (ord.storeName || ord.merchantName)) {
+        const cName = String(ord.storeName || ord.merchantName).trim().toLowerCase();
+        matchedStore = storesList.find(s => s.name && s.name.trim().toLowerCase() === cName);
+      }
+      if (matchedStore && matchedStore.name) {
+        ord.storeName = matchedStore.name;
+      }
+    }
+
+    function mergeOrderPair(baseOrd, incomingOrd) {
+      if (!baseOrd) return incomingOrd;
+      if (!incomingOrd) return baseOrd;
+      const baseRank = KDS_STATUS_RANK[baseOrd.status] || 0;
+      const incRank = KDS_STATUS_RANK[incomingOrd.status] || 0;
+      const primary = incRank > baseRank ? incomingOrd : baseOrd;
+      const secondary = incRank > baseRank ? baseOrd : incomingOrd;
+      const merged = {
+        ...secondary,
+        ...primary,
+        assignedMotoboyId: primary.assignedMotoboyId || secondary.assignedMotoboyId,
+        dispatchedAt: primary.dispatchedAt || secondary.dispatchedAt,
+        ifoodDispatched: Boolean(primary.ifoodDispatched || secondary.ifoodDispatched),
+        needsIFoodDispatch: Boolean((primary.needsIFoodDispatch || secondary.needsIFoodDispatch) && !(primary.ifoodDispatched || secondary.ifoodDispatched))
+      };
+      normalizeStoreNameFromStoresList(merged);
+      return merged;
+    }
+
+    function deduplicateOrdersList(list) {
+      const out = [];
+      for (const ord of (list || [])) {
+        if (!ord || !ord.id || ord.archived) continue;
+        normalizeStoreNameFromStoresList(ord);
+        const idx = out.findIndex(e => isSameOrderRecord(e, ord));
+        if (idx === -1) out.push(ord);
+        else out[idx] = mergeOrderPair(out[idx], ord);
+      }
+      return out;
+    }
+
     // --- POLLING CONTÍNUO IFOOD ---
     async function executeIFoodPoll() {
       if (!isServiceActive) return;
@@ -779,9 +850,10 @@
 
         if (data.success && Array.isArray(data.newOrders) && data.newOrders.length > 0) {
           for (const newOrd of data.newOrders) {
-            const existingIdx = orders.findIndex(o => (o.ifoodOrderId || o.id) === (newOrd.ifoodOrderId || newOrd.id));
-            if (existingIdx === -1) {
-              // Resolve KM e taxa para o novo pedido
+            normalizeStoreNameFromStoresList(newOrd);
+            const initialIdx = orders.findIndex(o => isSameOrderRecord(o, newOrd));
+            if (initialIdx === -1) {
+              // Resolve KM e taxa para o novo pedido antes de inserir
               await resolveDistanceForOrder(newOrd);
               if (newOrd.distanceKm) {
                 const fee = findFeeByDistanceKm(newOrd.distanceKm);
@@ -791,12 +863,18 @@
                 }
               }
 
-              orders.unshift(newOrd);
-              sessionOrdersReceived++;
-              hasNewOrders = true;
-
-              const kmText = newOrd.distanceKm ? ` (${newOrd.distanceKm} km)` : '';
-              addLog('NEW_ORDER', `Novo Pedido iFood #${newOrd.id || newOrd.displayId} - ${newOrd.customerName || 'Cliente'}${kmText}`);
+              // Revalida após o await caso o onSnapshot tenha sincronizado o mesmo pedido durante a busca de KM
+              const postAwaitIdx = orders.findIndex(o => isSameOrderRecord(o, newOrd));
+              if (postAwaitIdx === -1) {
+                orders.unshift(newOrd);
+                sessionOrdersReceived++;
+                hasNewOrders = true;
+                const kmText = newOrd.distanceKm ? ` (${newOrd.distanceKm} km)` : '';
+                addLog('NEW_ORDER', `Novo Pedido iFood #${newOrd.id || newOrd.displayId} - ${newOrd.customerName || 'Cliente'}${kmText}`);
+              } else {
+                orders[postAwaitIdx] = mergeOrderPair(orders[postAwaitIdx], newOrd);
+                hasNewOrders = true;
+              }
             }
           }
         }
@@ -804,8 +882,8 @@
         // Se houver atualizações de status nos pedidos existentes
         if (data.success && Array.isArray(data.updatedOrders) && data.updatedOrders.length > 0) {
           data.updatedOrders.forEach(upd => {
-            const target = orders.find(o => (o.ifoodOrderId || o.id) === (upd.ifoodOrderId || upd.id));
-            if (target && target.status !== upd.status) {
+            const target = orders.find(o => isSameOrderRecord(o, upd));
+            if (target && upd.status && (KDS_STATUS_RANK[upd.status] || 0) > (KDS_STATUS_RANK[target.status] || 0)) {
               target.status = upd.status;
               hasNewOrders = true;
               addLog('INFO', `Pedido #${target.id || target.displayId} status &rarr; ${upd.status.toUpperCase()}`);
@@ -814,6 +892,7 @@
         }
 
         if (hasNewOrders) {
+          orders = deduplicateOrdersList(orders);
           playNewOrderChime();
           updateMetricsUI();
           saveOrdersToFirebase();
@@ -837,7 +916,7 @@
     async function saveOrdersToFirebase() {
       if (!currentTenantId || !db) return;
       try {
-        const activeOrders = (orders || []).filter(o => !o.archived);
+        const activeOrders = deduplicateOrdersList((orders || []).filter(o => !o.archived));
         await setDoc(doc(db, "stores", currentTenantId, "state", "kds_orders"), {
           orders: activeOrders,
           updatedAt: Date.now(),
@@ -969,8 +1048,7 @@
         if (snap.exists()) {
           const data = snap.data();
           if (data && Array.isArray(data.orders)) {
-            // Se o update veio de outra tela, mescla preservando pedidos locais
-            orders = data.orders.filter(o => !o.archived);
+            orders = deduplicateOrdersList(data.orders.filter(o => !o.archived));
           }
         }
       }, (err) => addLog('WARN', 'Erro sync orders: ' + err.message));
@@ -1118,14 +1196,16 @@
           }
         }
 
-        // Adiciona aos pedidos ou atualiza
-        const existIdx = orders.findIndex(o => (o.ifoodOrderId || o.id) === (newOrd.ifoodOrderId || newOrd.id));
+        // Adiciona aos pedidos ou atualiza sem duplicar
+        normalizeStoreNameFromStoresList(newOrd);
+        const existIdx = orders.findIndex(o => isSameOrderRecord(o, newOrd));
         if (existIdx >= 0) {
-          orders[existIdx] = { ...orders[existIdx], ...newOrd };
+          orders[existIdx] = mergeOrderPair(orders[existIdx], newOrd);
         } else {
           orders.unshift(newOrd);
           sessionOrdersReceived++;
         }
+        orders = deduplicateOrdersList(orders);
 
         playNewOrderChime();
         updateMetricsUI();

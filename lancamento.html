@@ -1324,15 +1324,16 @@
             })
           });
 
-          const resData = await res.json();
-          if (resData.success) {
+          const ct = res.headers.get('content-type') || '';
+          const resData = ct.includes('application/json') ? await res.json() : { success: false, message: `HTTP ${res.status}` };
+          if (res.ok && resData && resData.success) {
             order.ifoodDispatched = true;
             order.needsIFoodDispatch = false;
             saveKdsOrdersToFirebase();
             showToast('🚀 Despachado no iFood!', `Pedido #${mbOrder.orderNumber} despachado com sucesso no iFood para ${mbName}!`, 'success');
           } else {
             console.warn('Resposta da API iFood:', resData);
-            showToast('Lançado para Motoboy!', `Pedido #${mbOrder.orderNumber} vinculado a ${mbName}. Sincronizado via nuvem com o PC.`, 'success');
+            showToast('Lançado para Motoboy!', `Pedido #${mbOrder.orderNumber} vinculado a ${mbName}. O PC principal confirmará o despacho no iFood.`, 'success');
           }
         } catch (err) {
           console.warn('Erro ao chamar dispatch direto:', err);
@@ -1615,6 +1616,9 @@
         }
         if (!fromCache) {
           window._launchCloudHydrated.motoboyOrders = true;
+          if (window._launchPendingLocalMotoboyOrderIds && window._launchPendingLocalMotoboyOrderIds.size > 0 && typeof window.saveMotoboyOrdersToFirebase === 'function') {
+            window.saveMotoboyOrdersToFirebase();
+          }
         }
       }
 
@@ -1641,6 +1645,9 @@
         }
         if (!fromCache) {
           window._launchCloudHydrated.kdsOrders = true;
+          if (window._launchPendingLocalOrderIds && window._launchPendingLocalOrderIds.size > 0 && typeof window.saveKdsOrdersToFirebase === 'function') {
+            window.saveKdsOrdersToFirebase();
+          }
         }
       }
 

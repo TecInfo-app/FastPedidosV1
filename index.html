@@ -3169,6 +3169,33 @@
     ];
 
     // --- WEB AUDIO API ALARM (DOUBLE BEEP 1 SEC DURATION WITH PROMISE) ---
+    let _sharedAlarmAudioCtx = null;
+    function getOrUnlockAlarmAudioCtx() {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) return null;
+      if (!_sharedAlarmAudioCtx || _sharedAlarmAudioCtx.state === 'closed') {
+        _sharedAlarmAudioCtx = new AudioContextClass();
+      }
+      if (_sharedAlarmAudioCtx.state === 'suspended') {
+        try {
+          const p = _sharedAlarmAudioCtx.resume();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (e) {}
+      }
+      return _sharedAlarmAudioCtx;
+    }
+
+    ['pointerdown', 'keydown', 'touchstart'].forEach(evtName => {
+      document.addEventListener(evtName, () => {
+        if (_sharedAlarmAudioCtx && _sharedAlarmAudioCtx.state === 'suspended') {
+          try {
+            const p = _sharedAlarmAudioCtx.resume();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (e) {}
+        }
+      }, { passive: true });
+    });
+
     function playDoubleBeepAlarm() {
       return new Promise((resolve) => {
         if (!isAudioEnabled) {
@@ -3177,17 +3204,15 @@
         }
 
         try {
-          const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-          if (!AudioContextClass) {
-            console.warn('Web Audio API não é suportada neste navegador.');
+          const ctx = getOrUnlockAlarmAudioCtx();
+          if (!ctx) {
             resolve('Web Audio API indisponível');
             return;
           }
 
-          const ctx = new AudioContextClass();
-
           if (ctx.state === 'suspended') {
-            ctx.resume();
+            resolve('Aguardando primeira interação na página para liberar áudio');
+            return;
           }
 
           const now = ctx.currentTime;
@@ -3227,12 +3252,12 @@
           osc2.stop(now + 0.88);
 
           setTimeout(() => {
-            try { ctx.close(); } catch (e) {}
+            try { masterGain.disconnect(); } catch (e) {}
             resolve('Alarme sonoro concluído com sucesso');
-          }, 1000);
+          }, 950);
 
         } catch (error) {
-          console.error('Falha ao emitir bip via Web Audio API:', error);
+          console.warn('Falha ao emitir bip via Web Audio API:', error);
           resolve('Erro ao executar o bip');
         }
       });
@@ -3423,13 +3448,116 @@
       }
     }
 
+    const KDS_STATUS_RANK = {
+      novo: 1,
+      confirmado: 2,
+      preparando: 3,
+      pronto: 4,
+      despachado: 5,
+      concluido: 6,
+      cancelado: 7
+    };
+
+    function isSameKdsOrder(a, b) {
+      if (!a || !b) return false;
+      const aIfood = a.ifoodOrderId ? String(a.ifoodOrderId).trim().toLowerCase() : '';
+      const bIfood = b.ifoodOrderId ? String(b.ifoodOrderId).trim().toLowerCase() : '';
+      if (aIfood && bIfood && aIfood === bIfood) return true;
+
+      const aId = a.id ? String(a.id).trim().toUpperCase() : '';
+      const bId = b.id ? String(b.id).trim().toUpperCase() : '';
+      if (aId && bId && aId === bId) return true;
+
+      const aDisp = a.displayId ? String(a.displayId).trim().replace(/^0+/, '') : '';
+      const bDisp = b.displayId ? String(b.displayId).trim().replace(/^0+/, '') : '';
+      if (aDisp && bDisp && aDisp === bDisp && (a.isRealIFood || a.isIFood || b.isRealIFood || b.isIFood)) {
+        const tsDiff = Math.abs((Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
+        if (!a.timestamp || !b.timestamp || tsDiff < 12 * 3600 * 1000) return true;
+      }
+      return false;
+    }
+    window.isSameKdsOrder = isSameKdsOrder;
+
+    function mergeKdsOrderRecords(baseOrd, incomingOrd) {
+      if (!baseOrd) return incomingOrd;
+      if (!incomingOrd) return baseOrd;
+
+      const baseRank = KDS_STATUS_RANK[baseOrd.status] || 0;
+      const incRank = KDS_STATUS_RANK[incomingOrd.status] || 0;
+      const primary = incRank > baseRank ? incomingOrd : baseOrd;
+      const secondary = incRank > baseRank ? baseOrd : incomingOrd;
+
+      const merged = {
+        ...secondary,
+        ...primary,
+        id: primary.id || secondary.id,
+        displayId: primary.displayId || secondary.displayId,
+        ifoodOrderId: primary.ifoodOrderId || secondary.ifoodOrderId,
+        assignedMotoboyId: primary.assignedMotoboyId || secondary.assignedMotoboyId,
+        dispatchedAt: primary.dispatchedAt || secondary.dispatchedAt,
+        ifoodDispatched: Boolean(primary.ifoodDispatched || secondary.ifoodDispatched),
+        needsIFoodDispatch: Boolean((primary.needsIFoodDispatch || secondary.needsIFoodDispatch) && !(primary.ifoodDispatched || secondary.ifoodDispatched)),
+        phoneLocalizer: primary.phoneLocalizer || secondary.phoneLocalizer || '',
+        customerPhone: primary.customerPhone || secondary.customerPhone || '',
+        ifoodDriverStatus: primary.ifoodDriverStatus || secondary.ifoodDriverStatus || null,
+        driverName: primary.driverName || secondary.driverName || ''
+      };
+
+      const validBaseDist = baseOrd.distanceKm && Number(baseOrd.distanceKm) > 0 && Number(baseOrd.distanceKm) <= 60;
+      const validIncDist = incomingOrd.distanceKm && Number(incomingOrd.distanceKm) > 0 && Number(incomingOrd.distanceKm) <= 60;
+      if (!validBaseDist && validIncDist) {
+        merged.distanceKm = incomingOrd.distanceKm;
+        merged.storeLat = incomingOrd.storeLat || merged.storeLat;
+        merged.storeLng = incomingOrd.storeLng || merged.storeLng;
+        merged.customerLat = incomingOrd.customerLat || merged.customerLat;
+        merged.customerLng = incomingOrd.customerLng || merged.customerLng;
+      } else if (validBaseDist && !validIncDist) {
+        merged.distanceKm = baseOrd.distanceKm;
+        merged.storeLat = baseOrd.storeLat || merged.storeLat;
+        merged.storeLng = baseOrd.storeLng || merged.storeLng;
+        merged.customerLat = baseOrd.customerLat || merged.customerLat;
+        merged.customerLng = baseOrd.customerLng || merged.customerLng;
+      } else if (merged.distanceKm && Number(merged.distanceKm) > 60) {
+        merged.distanceKm = null;
+      }
+
+      if (typeof window.getStoreForIFoodOrder === 'function') {
+        const matchedStore = window.getStoreForIFoodOrder(merged);
+        if (matchedStore && matchedStore.name) {
+          merged.storeName = matchedStore.name;
+        }
+      }
+      return merged;
+    }
+    window.mergeKdsOrderRecords = mergeKdsOrderRecords;
+
+    function deduplicateKdsOrdersList(list) {
+      if (!Array.isArray(list)) return [];
+      const result = [];
+      for (const ord of list) {
+        if (!ord || !ord.id || ord.archived) continue;
+        const idx = result.findIndex(existing => isSameKdsOrder(existing, ord));
+        if (idx === -1) {
+          if (typeof window.getStoreForIFoodOrder === 'function') {
+            const matchedStore = window.getStoreForIFoodOrder(ord);
+            if (matchedStore && matchedStore.name) ord.storeName = matchedStore.name;
+          }
+          result.push(ord);
+        } else {
+          result[idx] = mergeKdsOrderRecords(result[idx], ord);
+        }
+      }
+      return result;
+    }
+    window.deduplicateKdsOrdersList = deduplicateKdsOrdersList;
+
     // --- STORAGE & CREDENTIAL HELPERS ---
     function loadOrders() {
       const storageKey = getTenantStorageKey('orders');
       const saved = localStorage.getItem(storageKey);
       if (saved) {
         try {
-          orders = JSON.parse(saved);
+          orders = deduplicateKdsOrdersList(JSON.parse(saved));
         } catch (e) {
           orders = [];
         }
@@ -3447,7 +3575,7 @@
       _syncKdsOrdersTimer = setTimeout(() => {
         try {
           if (!window._cloudHydrated || !window._cloudHydrated.kdsOrders) return;
-          const activeOrders = (orders || []).filter(o => !o.archived);
+          const activeOrders = deduplicateKdsOrdersList((orders || []).filter(o => !o.archived));
           const compareStr = JSON.stringify(activeOrders);
           if (window._firebaseLastStateSynced_kds !== compareStr) {
             const payload = {
@@ -3464,6 +3592,7 @@
     }
 
     function saveOrders(skipFirebase = false) {
+      orders = deduplicateKdsOrdersList(orders);
       const tenantId = getCurrentTenantId();
       const storageKey = getTenantStorageKey('orders');
       localStorage.setItem(storageKey, JSON.stringify(orders));
@@ -3931,13 +4060,17 @@
             newOrd.status = 'confirmado';
           }
 
-          const existIdx = orders.findIndex(o => o.id === newOrd.id || o.ifoodOrderId === newOrd.ifoodOrderId);
+          const existIdx = orders.findIndex(o => isSameKdsOrder(o, newOrd));
           if (existIdx === -1) {
             orders.unshift(newOrd);
             saveOrders();
             renderKanban();
             playDoubleBeepAlarm();
             showToast('📦 Novo Pedido do iFood Real!', `Pedido ${newOrd.id} recuperado e adicionado ao painel!`, 'ifood');
+          } else {
+            orders[existIdx] = mergeKdsOrderRecords(orders[existIdx], newOrd);
+            saveOrders();
+            renderKanban();
           }
         }
       } catch (e) {
@@ -4056,35 +4189,16 @@
               }
             }
 
-            // Check if order already exists
-            const existingIdx = orders.findIndex(o => o.id === newOrd.id || o.ifoodOrderId === newOrd.ifoodOrderId);
+            // Check if order already exists (inclui deduplicação normalizada por UUID, ID e displayId)
+            const existingIdx = orders.findIndex(o => isSameKdsOrder(o, newOrd));
             if (existingIdx === -1) {
               orders.unshift(newOrd);
               addedCount++;
             } else {
-              // Update existing order data if necessary
-              const existing = orders[existingIdx];
-              if (newOrd.customerPhone && existing.customerPhone !== newOrd.customerPhone) {
-                existing.customerPhone = newOrd.customerPhone;
+              const beforeJson = JSON.stringify(orders[existingIdx]);
+              orders[existingIdx] = mergeKdsOrderRecords(orders[existingIdx], newOrd);
+              if (JSON.stringify(orders[existingIdx]) !== beforeJson) {
                 updatedAny = true;
-              }
-              if (newOrd.phoneLocalizer && existing.phoneLocalizer !== newOrd.phoneLocalizer) {
-                existing.phoneLocalizer = newOrd.phoneLocalizer;
-                updatedAny = true;
-              }
-              if (newOrd.distanceKm && !existing.distanceKm) {
-                existing.distanceKm = newOrd.distanceKm;
-                existing.customerLat = newOrd.customerLat;
-                existing.customerLng = newOrd.customerLng;
-                existing.storeLat = newOrd.storeLat;
-                existing.storeLng = newOrd.storeLng;
-                updatedAny = true;
-              }
-              if (existing.status !== 'concluido' && existing.status !== 'cancelado') {
-                if (newOrd.status && newOrd.status !== existing.status) {
-                  existing.status = newOrd.status;
-                  updatedAny = true;
-                }
               }
             }
           }
@@ -5351,9 +5465,9 @@
         }
 
         // Remove duplicado ou insere
-        const existIndex = orders.findIndex(o => o.id === newOrd.id || o.ifoodOrderId === newOrd.ifoodOrderId);
+        const existIndex = orders.findIndex(o => isSameKdsOrder(o, newOrd));
         if (existIndex !== -1) {
-          orders[existIndex] = { ...orders[existIndex], ...newOrd };
+          orders[existIndex] = mergeKdsOrderRecords(orders[existIndex], newOrd);
           showToast('Pedido Atualizado', `O pedido #${newOrd.id} foi sincronizado e atualizado.`, 'success');
         } else {
           orders.unshift(newOrd);
@@ -8376,21 +8490,28 @@
       pendingOrderData.motoboyId = motoboyId;
       closeMotoboyModal();
 
-      // Se for um pedido do iFood e ainda não tiver calculado a distância, tenta resolver rapidamente antes de decidir
+      // Se for um pedido do iFood e ainda não tiver calculado a distância, tenta resolver com timeout de 2.5s para nunca travar o despacho
       if (pendingOrderData.matchedIFoodId && !pendingOrderData.forceManualFee && !pendingOrderData.autoFeeValue) {
         const matchedOrd = orders.find(o => o.id === pendingOrderData.matchedIFoodId);
         if (matchedOrd) {
-          const resolvedKm = await resolveIFoodOrderDistanceKm(matchedOrd);
-          if (resolvedKm && resolvedKm > 0) {
-            pendingOrderData.detectedDistanceKm = Number(resolvedKm);
-            const matchedFee = findFeeByDistanceKm(resolvedKm);
-            if (matchedFee) {
-              pendingOrderData.autoFeeValue = Number(matchedFee.value);
-              pendingOrderData.autoFeeName = `${matchedFee.name} (${Number(resolvedKm).toFixed(1).replace('.', ',')} km)`;
+          try {
+            const resolvedKm = await Promise.race([
+              resolveIFoodOrderDistanceKm(matchedOrd),
+              new Promise(resolve => setTimeout(() => resolve(null), 2500))
+            ]);
+            if (resolvedKm && resolvedKm > 0 && pendingOrderData) {
+              pendingOrderData.detectedDistanceKm = Number(resolvedKm);
+              const matchedFee = findFeeByDistanceKm(resolvedKm);
+              if (matchedFee) {
+                pendingOrderData.autoFeeValue = Number(matchedFee.value);
+                pendingOrderData.autoFeeName = `${matchedFee.name} (${Number(resolvedKm).toFixed(1).replace('.', ',')} km)`;
+              }
             }
-          }
+          } catch (e) {}
         }
       }
+
+      if (!pendingOrderData) return;
 
       // Se identificou a taxa automática por KM para o pedido iFood, já lança direto sem precisar abrir o modal de taxas!
       if (pendingOrderData.matchedIFoodId && pendingOrderData.autoFeeValue > 0 && !pendingOrderData.forceManualFee) {
@@ -8494,6 +8615,14 @@
     // Despacho Automático do Pedido no iFood quando lançado para um Motoboy
     async function dispatchIFoodOrderOnLaunch(order, motoboy, mbOrder) {
       const mbName = motoboy ? motoboy.name : 'Motoboy';
+      const targetIfoodId = order.ifoodOrderId || order.id;
+
+      if (!window._dispatchAttemptTimestamps) window._dispatchAttemptTimestamps = new Map();
+      const attemptKey = String(targetIfoodId || order.id);
+      const lastAttempt = window._dispatchAttemptTimestamps.get(attemptKey) || 0;
+      if (order.ifoodDispatched) return;
+      if (Date.now() - lastAttempt < 12000) return;
+      window._dispatchAttemptTimestamps.set(attemptKey, Date.now());
       
       // Vincula o motoboy ao pedido no KDS e atualiza status para 'despachado'
       if (motoboy) {
@@ -8501,13 +8630,12 @@
       }
       order.status = 'despachado';
       order.needsIFoodDispatch = true;
-      order.dispatchedAt = Date.now();
-      saveOrders();
+      order.dispatchedAt = order.dispatchedAt || Date.now();
+      saveOrders(false);
       renderKanban();
 
       playDoubleBeepAlarm();
 
-      const targetIfoodId = order.ifoodOrderId || order.id;
       const isIFoodCandidate = Boolean(order.isRealIFood || order.isIFood || (targetIfoodId && String(targetIfoodId).length > 10));
       const cid = apiCredentials.clientId || order.clientId;
       const csec = apiCredentials.clientSecret || order.clientSecret;
@@ -8526,23 +8654,26 @@
               clientSecret: csec
             })
           });
-          const resData = await res.json();
-          if (resData.success) {
+          const ct = res.headers.get('content-type') || '';
+          const resData = ct.includes('application/json') ? await res.json() : { success: false, message: `HTTP ${res.status}` };
+          if (res.ok && resData && resData.success) {
             order.ifoodDispatched = true;
             order.needsIFoodDispatch = false;
-            saveOrders(true);
+            saveOrders(false); // Persiste na nuvem que o pedido já foi despachado no iFood
             showToast(
               '🚀 Despachado no iFood!', 
               `Pedido #${mbOrder.orderNumber} despachado no iFood com sucesso para ${mbName} (Taxa: ${formatCurrency(mbOrder.deliveryFee)})!`, 
               'success'
             );
           } else {
-            console.warn('Aviso API iFood no despacho:', resData);
-            showToast('Lançado com Sucesso', `Pedido #${mbOrder.orderNumber} lançado para ${mbName}. Sincronizado para confirmação no iFood.`, 'info');
+            console.warn('Aviso API iFood no despacho (tentará novamente se necessário):', resData);
+            window._dispatchAttemptTimestamps.delete(attemptKey);
+            showToast('Lançado para Motoboy', `Pedido #${mbOrder.orderNumber} registrado para ${mbName}. Aguardando confirmação de despacho no iFood.`, 'warning');
           }
         } catch (err) {
           console.error('Erro ao despachar pedido no iFood:', err);
-          showToast('Lançado para Motoboy', `Pedido #${mbOrder.orderNumber} registrado para ${mbName}. O PC principal confirmará o despacho no iFood.`, 'info');
+          window._dispatchAttemptTimestamps.delete(attemptKey);
+          showToast('Lançado para Motoboy', `Pedido #${mbOrder.orderNumber} registrado para ${mbName}. O sistema tentará despachar no iFood novamente.`, 'info');
         }
       } else {
         // Pedido avulso ou sem credenciais locais
@@ -11067,19 +11198,20 @@
             });
 
             // AUTO-DISPATCH NO IFOOD (PC MASTER):
-            if (!window._dispatchedIfoodFromPhoneSet) window._dispatchedIfoodFromPhoneSet = new Set();
+            if (!window._dispatchAttemptTimestamps) window._dispatchAttemptTimestamps = new Map();
             remoteOrders.forEach(mbOrd => {
-              if (!mbOrd || !mbOrd.orderNumber) return;
+              if (!mbOrd || !mbOrd.orderNumber || mbOrd.status === 'entregue') return;
               if (typeof findMatchingIFoodOrder === 'function') {
                 const matched = findMatchingIFoodOrder(mbOrd.orderNumber);
-                if (matched && !matched.ifoodDispatched && !window._dispatchedIfoodFromPhoneSet.has(String(matched.id))) {
+                if (matched && !matched.ifoodDispatched && matched.status !== 'concluido' && matched.status !== 'cancelado') {
                   const targetIfoodId = matched.ifoodOrderId || matched.id;
+                  const attemptKey = String(targetIfoodId || matched.id);
+                  const lastTry = window._dispatchAttemptTimestamps.get(attemptKey) || 0;
                   const isRealOrLong = Boolean(matched.isRealIFood || matched.isIFood || (targetIfoodId && String(targetIfoodId).length > 10));
-                  if (isRealOrLong) {
-                    window._dispatchedIfoodFromPhoneSet.add(String(matched.id));
+                  if (isRealOrLong && (Date.now() - lastTry > 15000)) {
                     matched.assignedMotoboyId = mbOrd.motoboyId;
                     matched.status = 'despachado';
-                    matched.dispatchedAt = Date.now();
+                    matched.dispatchedAt = matched.dispatchedAt || Date.now();
                     changedKds = true;
                     const mb = (motoboysList || []).find(m => m.id === mbOrd.motoboyId);
                     console.log(`🚀 [Auto-Dispatch iFood via Celular]: Despachando pedido #${mbOrd.orderNumber} para ${mb ? mb.name : 'Motoboy'}...`);
@@ -11092,8 +11224,12 @@
             });
 
             if (changedKds && typeof saveOrders === 'function') {
-              saveOrders(true); // skip write loopback
+              saveOrders(false);
               if (typeof renderKanban === 'function') renderKanban();
+            }
+
+            if (!fromCache && window._pendingLocalMotoboyOrderIds && window._pendingLocalMotoboyOrderIds.size > 0 && typeof syncMotoboyOrdersStateToFirebase === 'function') {
+              syncMotoboyOrdersStateToFirebase(tenantId);
             }
 
             if (typeof renderMotoboyMosaic === 'function') renderMotoboyMosaic();
@@ -11159,7 +11295,9 @@
           if (remoteOrders.length > 0 || docSnap.exists()) {
             const removedKdsSet = window._locallyRemovedOrderIds || new Set();
             remoteOrders = remoteOrders.filter(o => o && o.id && !removedKdsSet.has(String(o.id)));
-            const remoteKdsMap = new Map(remoteOrders.map(o => [String(o.id), o]));
+            if (typeof window.deduplicateKdsOrdersList === 'function') {
+              remoteOrders = window.deduplicateKdsOrdersList(remoteOrders);
+            }
 
             if (!fromCache && window._pendingLocalOrderIds) {
               remoteOrders.forEach(o => window._pendingLocalOrderIds.delete(String(o.id)));
@@ -11172,27 +11310,25 @@
               currentLocalKds.forEach(localOrd => {
                 if (!localOrd || !localOrd.id || localOrd.archived || removedKdsSet.has(String(localOrd.id))) return;
                 const sId = String(localOrd.id);
-                if (!remoteKdsMap.has(sId)) {
+                const matchIdx = remoteOrders.findIndex(r =>
+                  typeof window.isSameKdsOrder === 'function' ? window.isSameKdsOrder(r, localOrd) : String(r.id) === sId
+                );
+                if (matchIdx === -1) {
                   if (pendingKdsSet.has(sId)) {
                     remoteOrders.push(localOrd);
                   }
                 } else {
-                  const remOrd = remoteKdsMap.get(sId);
-                  if (localOrd.distanceKm && Number(localOrd.distanceKm) <= 60 && (!remOrd.distanceKm || Number(remOrd.distanceKm) > 60)) {
-                    remOrd.distanceKm = localOrd.distanceKm;
-                    remOrd.storeLat = localOrd.storeLat;
-                    remOrd.storeLng = localOrd.storeLng;
-                    remOrd.customerLat = localOrd.customerLat;
-                    remOrd.customerLng = localOrd.customerLng;
-                  } else if (remOrd.distanceKm && Number(remOrd.distanceKm) > 60) {
-                    remOrd.distanceKm = null;
-                    remOrd.storeLat = null;
-                    remOrd.storeLng = null;
+                  // Preserva status mais avançado (ex.: despachado/ifoodDispatched local que ainda não subiu) e distância válida
+                  if (typeof window.mergeKdsOrderRecords === 'function') {
+                    remoteOrders[matchIdx] = window.mergeKdsOrderRecords(remoteOrders[matchIdx], localOrd);
                   }
                 }
               });
             }
 
+            if (typeof window.deduplicateKdsOrdersList === 'function') {
+              remoteOrders = window.deduplicateKdsOrdersList(remoteOrders);
+            }
             remoteOrders.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
             if (!fromCache) {
               window._firebaseLastStateSynced_kds = JSON.stringify(remoteOrders);
@@ -11208,15 +11344,34 @@
             
             if (typeof renderKanban === 'function') renderKanban();
 
+            // Se algum motoboy já recebeu esse pedido antes do KDS sincronizar, dispara o vínculo e despacho agora
+            const currentMbOrders = (typeof window.getMotoboyOrders === 'function' ? window.getMotoboyOrders() : window.motoboyOrders) || [];
+            if (currentMbOrders.length > 0 && typeof findMatchingIFoodOrder === 'function') {
+              currentMbOrders.forEach(mbOrd => {
+                if (!mbOrd || !mbOrd.orderNumber || mbOrd.status === 'entregue') return;
+                const matched = findMatchingIFoodOrder(mbOrd.orderNumber);
+                if (matched && !matched.ifoodDispatched && matched.status !== 'concluido' && matched.status !== 'cancelado') {
+                  const targetIfoodId = matched.ifoodOrderId || matched.id;
+                  const hasValidIfoodId = targetIfoodId && (matched.isRealIFood || matched.isIFood || String(targetIfoodId).length > 10);
+                  if (hasValidIfoodId && typeof dispatchIFoodOrderOnLaunch === 'function') {
+                    const mb = (window.motoboysList || []).find(m => m.id === mbOrd.motoboyId);
+                    dispatchIFoodOrderOnLaunch(matched, mb, mbOrd);
+                  }
+                }
+              });
+            }
+
             // GARANTIA DE DESPACHO NO IFOOD (PC MASTER):
-            if (!window._pcDispatchedToApiSet) window._pcDispatchedToApiSet = new Set();
+            if (!window._dispatchAttemptTimestamps) window._dispatchAttemptTimestamps = new Map();
             if (apiCredentials && apiCredentials.clientId && apiCredentials.clientSecret) {
               remoteOrders.forEach(remOrd => {
                 const targetIfoodId = remOrd.ifoodOrderId || remOrd.id;
                 const isDispatched = remOrd.status === 'despachado';
                 const hasValidIfoodId = targetIfoodId && (remOrd.isRealIFood || remOrd.isIFood || String(targetIfoodId).length > 10);
-                if (isDispatched && hasValidIfoodId && !remOrd.ifoodDispatched && !window._pcDispatchedToApiSet.has(String(targetIfoodId))) {
-                  window._pcDispatchedToApiSet.add(String(targetIfoodId));
+                const attemptKey = String(targetIfoodId || remOrd.id);
+                const lastTry = window._dispatchAttemptTimestamps.get(attemptKey) || 0;
+                if (isDispatched && hasValidIfoodId && !remOrd.ifoodDispatched && (Date.now() - lastTry > 15000)) {
+                  window._dispatchAttemptTimestamps.set(attemptKey, Date.now());
                   console.log(`🚀 [PC Master Auto-Dispatch]: Despachando pedido #${remOrd.orderNumber || remOrd.id} (${targetIfoodId}) no iFood...`);
                   fetch(`${getApiBaseUrl()}/api/ifood/order-action`, {
                     method: 'POST',
@@ -11227,16 +11382,27 @@
                       clientId: apiCredentials.clientId,
                       clientSecret: apiCredentials.clientSecret
                     })
-                  }).then(r => r.json()).then(res => {
-                    if (res && res.success) {
+                  }).then(async r => {
+                    const ct = r.headers.get('content-type') || '';
+                    const res = ct.includes('application/json') ? await r.json() : { success: false };
+                    if (r.ok && res && res.success) {
                       remOrd.ifoodDispatched = true;
                       remOrd.needsIFoodDispatch = false;
                       showToast('🚀 Despachado no iFood!', `Pedido #${remOrd.orderNumber || remOrd.id} despachado com sucesso via API iFood (via celular)!`, 'success');
-                      if (typeof saveOrders === 'function') saveOrders(true);
+                      if (typeof saveOrders === 'function') saveOrders(false);
+                    } else {
+                      window._dispatchAttemptTimestamps.delete(attemptKey);
                     }
-                  }).catch(e => console.warn('Erro PC Master auto-dispatch:', e));
+                  }).catch(e => {
+                    window._dispatchAttemptTimestamps.delete(attemptKey);
+                    console.warn('Erro PC Master auto-dispatch:', e);
+                  });
                 }
               });
+            }
+
+            if (!fromCache && window._pendingLocalOrderIds && window._pendingLocalOrderIds.size > 0 && typeof syncKdsOrdersStateToFirebase === 'function') {
+              syncKdsOrdersStateToFirebase(tenantId);
             }
           } else if (!fromCache && !docSnap.exists()) {
             window._cloudHydrated.kdsOrders = true;
