@@ -257,24 +257,54 @@ function formatIFoodOrder(raw, eventCode = '') {
   };
 }
 
-async function enrichFormattedOrderDistance(formatted, token, fallbackMerchantId) {
+const allMerchantsCache = {};
+
+async function getDiscoveredMerchantIds(clientId, clientSecret, token) {
+  const cacheKey = `${clientId}:${clientSecret}`;
+  const now = Date.now();
+  if (allMerchantsCache[cacheKey] && allMerchantsCache[cacheKey].expiresAt > now) {
+    return allMerchantsCache[cacheKey].ids;
+  }
   try {
-    if (!formatted.storeLat || !formatted.storeLng) {
-      const targetMid = formatted.merchantId || fallbackMerchantId || '';
-      const mCoords = await getMerchantCoordinates(targetMid, token);
-      if (mCoords) {
-        formatted.storeLat = mCoords.lat;
-        formatted.storeLng = mCoords.lng;
+    const mRes = await fetch('https://merchant-api.ifood.com.br/merchant/v1.0/merchants', {
+      headers: { Authorization: `Bearer ${token}` }
+    });
+    if (mRes.ok) {
+      const mList = await mRes.json();
+      if (Array.isArray(mList) && mList.length > 0) {
+        const ids = mList.map(m => m && m.id ? String(m.id).toLowerCase().trim() : '').filter(Boolean);
+        allMerchantsCache[cacheKey] = { ids, expiresAt: now + 5 * 60 * 1000 };
+        return ids;
       }
     }
-    if (formatted.storeLat && formatted.storeLng && formatted.customerLat && formatted.customerLng) {
-      formatted.distanceKm = await calculateRouteDistanceKm(
-        formatted.storeLat,
-        formatted.storeLng,
-        formatted.customerLat,
-        formatted.customerLng
-      );
-    }
+  } catch (e) {}
+  return [];
+}
+
+async function enrichFormattedOrderDistance(formatted, token, fallbackMerchantId) {
+  try {
+    const task = (async () => {
+      if (!formatted.storeLat || !formatted.storeLng) {
+        const targetMid = formatted.merchantId || fallbackMerchantId || '';
+        const mCoords = await getMerchantCoordinates(targetMid, token);
+        if (mCoords) {
+          formatted.storeLat = mCoords.lat;
+          formatted.storeLng = mCoords.lng;
+        }
+      }
+      if (formatted.storeLat && formatted.storeLng && formatted.customerLat && formatted.customerLng) {
+        formatted.distanceKm = await calculateRouteDistanceKm(
+          formatted.storeLat,
+          formatted.storeLng,
+          formatted.customerLat,
+          formatted.customerLng
+        );
+      }
+    })();
+    await Promise.race([
+      task,
+      new Promise(resolve => setTimeout(resolve, 2500))
+    ]);
   } catch (e) {}
   return formatted;
 }
@@ -460,7 +490,9 @@ export default {
       if (pathname === '/api/ifood/poll' && request.method === 'POST') {
         const body = await request.json();
         const { clientId, clientSecret, autoConfirm } = body;
-        const knownOrderIds = Array.isArray(body.knownOrderIds) ? body.knownOrderIds : [];
+        const knownOrderIds = Array.isArray(body.knownOrderIds)
+          ? body.knownOrderIds.map(id => String(id || '').trim().toLowerCase()).filter(id => id.length >= 8)
+          : [];
 
         if (!clientId || !clientSecret) {
           return new Response(JSON.stringify({ success: false, message: 'Faltam credenciais.' }), {
@@ -470,14 +502,16 @@ export default {
         }
 
         const token = await getIFoodToken(clientId, clientSecret);
-        const merchantIdsList = extractMerchantIds(body);
-        
-        const pollHeaders = { 
+        const clientMerchantIds = extractMerchantIds(body);
+        const discoveredMerchantIds = await getDiscoveredMerchantIds(clientId, clientSecret, token);
+        const merchantIdsList = Array.from(new Set([...clientMerchantIds, ...discoveredMerchantIds]));
+
+        const pollHeaders = {
           Authorization: `Bearer ${token}`,
           Accept: 'application/json'
         };
 
-        // Cabeçalho estrito para o iFood ler TODAS as lojas sem espaços
+        // Cabeçalho estrito para o iFood ler TODAS as lojas conectadas sem espaços
         if (merchantIdsList.length > 0) {
           pollHeaders['x-polling-merchants'] = merchantIdsList.join(',');
         }
@@ -486,13 +520,12 @@ export default {
         const pollUrl = 'https://merchant-api.ifood.com.br/events/v1.0/events:polling?categories=ALL';
         let pollRes = await fetch(pollUrl, { headers: pollHeaders });
 
-        // Se falhar e estávamos filtrando por merchant, faz fallback sem x-polling-merchants
-        // (O iFood retorna eventos de todas as lojas vinculadas à conta quando o header não é enviado)
-        if (!pollRes.ok && pollHeaders['x-polling-merchants']) {
+        // Se retornar 204 ou falhar enquanto filtrava por merchant, faz fallback sem x-polling-merchants
+        if ((pollRes.status === 204 || !pollRes.ok) && pollHeaders['x-polling-merchants']) {
           const fbHeaders = { ...pollHeaders };
           delete fbHeaders['x-polling-merchants'];
           const fbRes = await fetch(pollUrl, { headers: fbHeaders });
-          if (fbRes.ok || fbRes.status === 204) {
+          if ((fbRes.ok && fbRes.status !== 204) || !pollRes.ok) {
             pollRes = fbRes;
             delete pollHeaders['x-polling-merchants'];
           }
@@ -506,7 +539,7 @@ export default {
         }
 
         if (pollRes.status === 204) {
-          return new Response(JSON.stringify({ success: true, eventsCount: 0, newOrders: [], updatedEvents: [] }), {
+          return new Response(JSON.stringify({ success: true, eventsCount: 0, eventsProcessed: 0, newOrders: [], updatedEvents: [] }), {
             status: 200,
             headers: getCorsHeaders()
           });
@@ -530,6 +563,9 @@ export default {
         const newOrders = [];
         const updatedEvents = [];
         const ackEvents = [];
+        const fetchedOrdersInBatch = new Map();
+        const failedOrdersInBatch = new Set();
+        const MAX_NEW_ORDERS_PER_POLL = 6;
 
         // Códigos que acionam a busca completa dos dados do pedido (não apenas PLC!)
         const FETCH_ORDER_CODES = [
@@ -543,39 +579,66 @@ export default {
           'SCH', 'SCHEDULED'
         ];
 
-        const CANCEL_CODES = ['CAN', 'CANCELLED', 'CANCELLATION_REQUESTED', 'CAR'];
+        const CANCEL_CODES = ['CAN', 'CANCELLED', 'CANCELED', 'CANCELLATION_REQUESTED', 'CAR', 'CPR', 'CCR', 'CRQ'];
         const DISPATCH_CODES = ['DSP', 'DISPATCHED'];
+        const READY_CODES = ['RTP', 'READY_TO_PICKUP', 'RTS'];
         const CONCLUDED_CODES = ['CON', 'CONCLUDED', 'DELIVERED'];
-        const DRIVER_ASSIGNED_CODES = ['COLLECT_READY', 'DRIVER_ASSIGNED', 'DRIVER_DISPATCHED', 'ASSIGN_DRIVER'];
-        const DRIVER_ARRIVED_CODES = ['DRIVER_ARRIVED_AT_MERCHANT', 'ARRIVED_AT_ORIGIN'];
+        const DRIVER_ASSIGNED_CODES = ['ADR', 'ASSIGNED_DRIVER', 'COLLECT_READY', 'DRIVER_ASSIGNED', 'DRIVER_DISPATCHED', 'ASSIGN_DRIVER'];
+        const DRIVER_ARRIVED_CODES = ['AAO', 'DRIVER_ARRIVED_AT_MERCHANT', 'ARRIVED_AT_ORIGIN'];
 
         if (Array.isArray(events)) {
           for (const evt of events) {
             const code = String(evt.code || '').toUpperCase();
             const fullCode = String(evt.fullCode || '').toUpperCase();
-            const orderId = evt.orderId || evt.correlationId || evt.id;
+            const allCodes = `${code} ${fullCode}`;
+            const orderId = evt.orderId || evt.correlationId || evt.metadata?.orderId || evt.metadata?.id || '';
+            const normOrderId = String(orderId || '').trim().toLowerCase();
+
+            if (!normOrderId) {
+              // Evento sem orderId (ex: mudança de status da loja) pode ser confirmado sem travar fila
+              if (evt.id) ackEvents.push({ id: evt.id });
+              continue;
+            }
 
             if (DRIVER_ASSIGNED_CODES.includes(code) || DRIVER_ASSIGNED_CODES.includes(fullCode)) {
               ackEvents.push({ id: evt.id });
-              updatedEvents.push({ 
-                ifoodOrderId: orderId, 
-                driverEvent: 'ASSIGNED', 
-                driverName: evt.metadata?.driverName || 'Entregador iFood' 
+              updatedEvents.push({
+                ifoodOrderId: orderId,
+                driverEvent: 'ASSIGNED',
+                driverName: evt.metadata?.driverName || 'Entregador iFood'
               });
             } else if (DRIVER_ARRIVED_CODES.includes(code) || DRIVER_ARRIVED_CODES.includes(fullCode)) {
               ackEvents.push({ id: evt.id });
               updatedEvents.push({ ifoodOrderId: orderId, driverEvent: 'ARRIVED' });
             }
 
-            const isKnown = Array.isArray(knownOrderIds) && knownOrderIds.some(id => id === orderId || id.endsWith(orderId) || orderId.endsWith(id));
-            const isCancel = CANCEL_CODES.includes(code) || CANCEL_CODES.includes(fullCode);
+            const isKnown = knownOrderIds.some(id => id === normOrderId || id.endsWith(normOrderId) || normOrderId.endsWith(id));
+            const isCancel = CANCEL_CODES.includes(code) || CANCEL_CODES.includes(fullCode) || allCodes.includes('CANCEL');
             const shouldFetchOrder = (!isKnown && !isCancel) || FETCH_ORDER_CODES.includes(code) || FETCH_ORDER_CODES.includes(fullCode);
 
             if (shouldFetchOrder && !isKnown && orderId) {
+              // Se já baixamos este pedido neste mesmo lote (ex.: veio PLC + CFM juntos), confirma direto
+              if (fetchedOrdersInBatch.has(normOrderId)) {
+                ackEvents.push({ id: evt.id });
+                if (DISPATCH_CODES.includes(code) || DISPATCH_CODES.includes(fullCode)) {
+                  const existingOrd = fetchedOrdersInBatch.get(normOrderId);
+                  if (existingOrd) existingOrd.status = 'despachado';
+                } else if (CONCLUDED_CODES.includes(code) || CONCLUDED_CODES.includes(fullCode)) {
+                  const existingOrd = fetchedOrdersInBatch.get(normOrderId);
+                  if (existingOrd) existingOrd.status = 'concluido';
+                }
+                continue;
+              }
+
+              // Evita estourar limite de subrequisições/tempo do Worker quando chegam muitos pedidos juntos:
+              // os pedidos excedentes ficam na fila do iFood (sem ACK) e entram no próximo poll (2.5s depois).
+              if (failedOrdersInBatch.has(normOrderId) || newOrders.length >= MAX_NEW_ORDERS_PER_POLL) {
+                continue;
+              }
+
               let orderFetched = false;
               let raw = null;
 
-              // Tenta buscar os dados com 1 retry rápido de 300ms caso o microserviço do iFood tenha atraso
               for (let attempt = 0; attempt < 2; attempt++) {
                 try {
                   const orderRes = await fetch(`https://merchant-api.ifood.com.br/order/v1.0/orders/${orderId}`, {
@@ -590,7 +653,7 @@ export default {
                 } catch (fetchErr) {}
 
                 if (attempt === 0) {
-                  await new Promise(r => setTimeout(r, 300));
+                  await new Promise(r => setTimeout(r, 250));
                 }
               }
 
@@ -598,6 +661,7 @@ export default {
                 const formatted = formatIFoodOrder(raw, code);
                 await enrichFormattedOrderDistance(formatted, token, merchantIdsList[0] || '');
                 newOrders.push(formatted);
+                fetchedOrdersInBatch.set(normOrderId, formatted);
                 // CRÍTICO: SOMENTE confirma recebimento (acknowledgment) se o pedido foi capturado com sucesso!
                 ackEvents.push({ id: evt.id });
 
@@ -611,18 +675,20 @@ export default {
                   } catch (confErr) {}
                 }
               } else {
+                failedOrdersInBatch.add(normOrderId);
                 console.error(`[FAST PEDIDOS] Detalhes do pedido ${orderId} ainda não disponíveis no iFood. Deixando evento na fila para reentrega imediata no próximo poll.`);
-                // NÃO damos ackEvents.push! O iFood reenviará este evento no próximo polling!
               }
             } else {
               // Pedido já conhecido ou evento de transição de status
               ackEvents.push({ id: evt.id });
-              if (CANCEL_CODES.includes(code) || CANCEL_CODES.includes(fullCode)) {
+              if (isCancel) {
                 updatedEvents.push({ ifoodOrderId: orderId, newStatus: 'cancelado' });
               } else if (DISPATCH_CODES.includes(code) || DISPATCH_CODES.includes(fullCode)) {
                 updatedEvents.push({ ifoodOrderId: orderId, newStatus: 'despachado' });
               } else if (CONCLUDED_CODES.includes(code) || CONCLUDED_CODES.includes(fullCode)) {
                 updatedEvents.push({ ifoodOrderId: orderId, newStatus: 'concluido' });
+              } else if (READY_CODES.includes(code) || READY_CODES.includes(fullCode)) {
+                updatedEvents.push({ ifoodOrderId: orderId, newStatus: 'pronto' });
               }
             }
           }
@@ -655,11 +721,12 @@ export default {
           }
         }
 
-        return new Response(JSON.stringify({ 
-          success: true, 
-          eventsCount: events.length, 
-          newOrders, 
-          updatedEvents 
+        return new Response(JSON.stringify({
+          success: true,
+          eventsCount: Array.isArray(events) ? events.length : 0,
+          eventsProcessed: Array.isArray(events) ? events.length : 0,
+          newOrders,
+          updatedEvents
         }), {
           status: 200,
           headers: getCorsHeaders()

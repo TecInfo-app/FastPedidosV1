@@ -432,31 +432,61 @@ function formatIFoodOrder(rawOrder: any, defaultStatus = 'confirmado') {
   };
 }
 
+const allMerchantsServerCache: Record<string, { ids: string[]; expiresAt: number }> = {};
+
+async function getDiscoveredMerchantIdsServer(clientId: string, clientSecret: string, token: string): Promise<string[]> {
+  const cacheKey = `${clientId}:${clientSecret}`;
+  const now = Date.now();
+  if (allMerchantsServerCache[cacheKey] && allMerchantsServerCache[cacheKey].expiresAt > now) {
+    return allMerchantsServerCache[cacheKey].ids;
+  }
+  try {
+    const mRes = await fetch('https://merchant-api.ifood.com.br/merchant/v1.0/merchants', {
+      headers: { 'Authorization': `Bearer ${token}` }
+    });
+    if (mRes.ok) {
+      const mList: any = await mRes.json();
+      if (Array.isArray(mList) && mList.length > 0) {
+        const ids = mList.map((m: any) => m?.id ? String(m.id).toLowerCase().trim() : '').filter(Boolean);
+        allMerchantsServerCache[cacheKey] = { ids, expiresAt: now + 5 * 60 * 1000 };
+        return ids;
+      }
+    }
+  } catch (mErr) {}
+  return [];
+}
+
 async function enrichFormattedOrderDistance(formatted: any, token: string, fallbackMerchantId?: string) {
   try {
-    if (!formatted.storeLat || !formatted.storeLng) {
-      const targetMid = formatted.merchantId || fallbackMerchantId || '';
-      const mCoords = await getMerchantCoordinates(targetMid, token);
-      if (mCoords) {
-        formatted.storeLat = mCoords.lat;
-        formatted.storeLng = mCoords.lng;
+    const task = (async () => {
+      if (!formatted.storeLat || !formatted.storeLng) {
+        const targetMid = formatted.merchantId || fallbackMerchantId || '';
+        const mCoords = await getMerchantCoordinates(targetMid, token);
+        if (mCoords) {
+          formatted.storeLat = mCoords.lat;
+          formatted.storeLng = mCoords.lng;
+        }
       }
-    }
-    if ((!formatted.customerLat || !formatted.customerLng) && formatted.customerAddress && formatted.customerAddress !== 'Endereço não informado') {
-      const cGeo = await geocodeAddressServer(formatted.customerAddress);
-      if (cGeo) {
-        formatted.customerLat = cGeo.lat;
-        formatted.customerLng = cGeo.lng;
+      if ((!formatted.customerLat || !formatted.customerLng) && formatted.customerAddress && formatted.customerAddress !== 'Endereço não informado') {
+        const cGeo = await geocodeAddressServer(formatted.customerAddress);
+        if (cGeo) {
+          formatted.customerLat = cGeo.lat;
+          formatted.customerLng = cGeo.lng;
+        }
       }
-    }
-    if (formatted.storeLat && formatted.storeLng && formatted.customerLat && formatted.customerLng) {
-      formatted.distanceKm = await calculateRouteDistanceKm(
-        formatted.storeLat,
-        formatted.storeLng,
-        formatted.customerLat,
-        formatted.customerLng
-      );
-    }
+      if (formatted.storeLat && formatted.storeLng && formatted.customerLat && formatted.customerLng) {
+        formatted.distanceKm = await calculateRouteDistanceKm(
+          formatted.storeLat,
+          formatted.storeLng,
+          formatted.customerLat,
+          formatted.customerLng
+        );
+      }
+    })();
+    await Promise.race([
+      task,
+      new Promise(resolve => setTimeout(resolve, 2500))
+    ]);
   } catch (e) {}
   return formatted;
 }
@@ -468,7 +498,9 @@ app.post('/api/ifood/poll', async (req, res) => {
     const clientSecret = req.body.clientSecret || process.env.IFOOD_CLIENT_SECRET;
     const merchantId = req.body.merchantId || process.env.IFOOD_MERCHANT_ID;
     const autoConfirm = req.body.autoConfirm !== undefined ? req.body.autoConfirm : true;
-    const knownOrderIds: string[] = Array.isArray(req.body.knownOrderIds) ? req.body.knownOrderIds : [];
+    const knownOrderIds: string[] = Array.isArray(req.body.knownOrderIds)
+      ? req.body.knownOrderIds.map((id: any) => String(id || '').trim().toLowerCase()).filter((id: string) => id.length >= 8)
+      : [];
 
     if (!clientId || !clientSecret) {
       return res.status(400).json({
@@ -485,25 +517,16 @@ app.post('/api/ifood/poll', async (req, res) => {
       'Accept': 'application/json'
     };
 
-    let cleanMerchants = '';
-    if (merchantId && typeof merchantId === 'string' && merchantId.trim() !== '') {
-      cleanMerchants = merchantId.split(',').map((m: string) => m.trim()).filter(Boolean).join(',');
+    const clientMerchantSet = new Set<string>();
+    const rawM = [merchantId, req.body.merchantIds, ...(Array.isArray(req.body.allMerchantIds) ? req.body.allMerchantIds : [])].filter(Boolean).join(' ');
+    const uuidMatches = rawM.replace(/[\r\n\t]/g, '').match(/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/g);
+    if (uuidMatches) {
+      uuidMatches.forEach((m: string) => clientMerchantSet.add(m.toLowerCase().trim()));
     }
+    const discoveredMerchants = await getDiscoveredMerchantIdsServer(clientId, clientSecret, token);
+    discoveredMerchants.forEach(m => clientMerchantSet.add(m));
 
-    // Auto-discover merchants if none provided
-    if (!cleanMerchants) {
-      try {
-        const mRes = await fetch('https://merchant-api.ifood.com.br/merchant/v1.0/merchants', {
-          headers: { 'Authorization': `Bearer ${token}` }
-        });
-        if (mRes.ok) {
-          const mList: any = await mRes.json();
-          if (Array.isArray(mList) && mList.length > 0) {
-            cleanMerchants = mList.map((m: any) => m.id).filter(Boolean).join(',');
-          }
-        }
-      } catch (mErr) {}
-    }
+    const cleanMerchants = Array.from(clientMerchantSet).join(',');
 
     if (cleanMerchants) {
       headers['x-polling-merchants'] = cleanMerchants;
@@ -517,7 +540,7 @@ app.post('/api/ifood/poll', async (req, res) => {
       const fbHeaders = { ...headers };
       delete fbHeaders['x-polling-merchants'];
       const fbRes = await fetch(pollUrl, { method: 'GET', headers: fbHeaders });
-      if (fbRes.ok && fbRes.status !== 204) {
+      if ((fbRes.ok && fbRes.status !== 204) || !pollRes.ok) {
         pollRes = fbRes;
         delete headers['x-polling-merchants'];
       }
@@ -530,7 +553,7 @@ app.post('/api/ifood/poll', async (req, res) => {
     }
 
     if (pollRes.status === 204) {
-      return res.json({ success: true, eventsCount: 0, newOrders: [], updatedEvents: [] });
+      return res.json({ success: true, eventsCount: 0, eventsProcessed: 0, newOrders: [], updatedEvents: [] });
     }
 
     if (!pollRes.ok) {
@@ -543,24 +566,33 @@ app.post('/api/ifood/poll', async (req, res) => {
 
     const events = await pollRes.json();
     if (!Array.isArray(events) || events.length === 0) {
-      return res.json({ success: true, eventsCount: 0, newOrders: [], updatedEvents: [] });
+      return res.json({ success: true, eventsCount: 0, eventsProcessed: 0, newOrders: [], updatedEvents: [] });
     }
 
     const newOrders: any[] = [];
     const updatedEvents: any[] = [];
     const ackEvents: { id: string }[] = [];
+    const fetchedOrdersInBatch = new Map<string, any>();
+    const failedOrdersInBatch = new Set<string>();
+    const MAX_NEW_ORDERS_PER_POLL = 8;
 
     for (const evt of events) {
       const code = String(evt.code || '').toUpperCase();
       const fullCode = String(evt.fullCode || '').toUpperCase();
       const allCodes = `${code} ${fullCode}`;
-      const orderId = evt.orderId || evt.correlationId || evt.metadata?.orderId || evt.metadata?.id || evt.id;
+      const orderId = evt.orderId || evt.correlationId || evt.metadata?.orderId || evt.metadata?.id || '';
+      const normOrderId = String(orderId || '').trim().toLowerCase();
+
+      if (!normOrderId) {
+        if (evt.id) ackEvents.push({ id: evt.id });
+        continue;
+      }
 
       const isCancellationRequested = (
         code === 'CAR' || code === 'CPR' || code === 'CCR' || code === 'CRQ' ||
         allCodes.includes('CANCELLATION_REQUEST') || allCodes.includes('CANCELLATION_REQUESTED') || allCodes.includes('CANCEL_REQUEST')
       );
-      
+
       const isCancelled = (
         code === 'CAN' || code === 'COD' || allCodes.includes('CANCELLED') || allCodes.includes('CANCELED')
       );
@@ -634,7 +666,7 @@ app.post('/api/ifood/poll', async (req, res) => {
           newStatus: 'cancelado'
         });
       } else if (orderId) {
-        const isKnown = knownOrderIds.some(id => id === orderId || id.endsWith(orderId) || orderId.endsWith(id));
+        const isKnown = knownOrderIds.some(id => id === normOrderId || id.endsWith(normOrderId) || normOrderId.endsWith(id));
 
         const shouldFetch = !isKnown || (
           code === 'PLC' || fullCode === 'PLACED' || allCodes.includes('PLACED') ||
@@ -648,6 +680,20 @@ app.post('/api/ifood/poll', async (req, res) => {
         );
 
         if (shouldFetch && !isKnown) {
+          if (fetchedOrdersInBatch.has(normOrderId)) {
+            ackEvents.push({ id: evt.id });
+            const existingOrd = fetchedOrdersInBatch.get(normOrderId);
+            if (existingOrd) {
+              if (code === 'DSP' || fullCode === 'DISPATCHED' || allCodes.includes('DISPATCH')) existingOrd.status = 'despachado';
+              else if (code === 'CON' || fullCode === 'CONCLUDED' || allCodes.includes('CONCLUDED') || allCodes.includes('DELIVERED')) existingOrd.status = 'concluido';
+            }
+            continue;
+          }
+
+          if (failedOrdersInBatch.has(normOrderId) || newOrders.length >= MAX_NEW_ORDERS_PER_POLL) {
+            continue;
+          }
+
           let orderFetched = false;
           let rawOrder: any = null;
 
@@ -666,7 +712,7 @@ app.post('/api/ifood/poll', async (req, res) => {
             } catch (orderErr) {}
 
             if (attempt === 0) {
-              await new Promise(r => setTimeout(r, 300));
+              await new Promise(r => setTimeout(r, 250));
             }
           }
 
@@ -686,13 +732,13 @@ app.post('/api/ifood/poll', async (req, res) => {
             const formatted = formatIFoodOrder(rawOrder, initialStatus);
             await enrichFormattedOrderDistance(formatted, token, cleanMerchants);
             newOrders.push(formatted);
+            fetchedOrdersInBatch.set(normOrderId, formatted);
             ackEvents.push({ id: evt.id });
           } else {
+            failedOrdersInBatch.add(normOrderId);
             console.warn(`[POLL SAFEGUARD] Pedido ${orderId} ainda processando no iFood. Deixando evento na fila para entrega imediata.`);
-            // Critical: DO NOT ack this event so iFood redelivers it on next poll
           }
         } else {
-          // Known order update
           ackEvents.push({ id: evt.id });
           const isConcluded = code === 'CON' || fullCode === 'CONCLUDED' || allCodes.includes('CONCLUDED') || allCodes.includes('DELIVERED');
           const isDispatched = code === 'DSP' || fullCode === 'DISPATCHED' || allCodes.includes('DISPATCH');
@@ -741,6 +787,7 @@ app.post('/api/ifood/poll', async (req, res) => {
     return res.json({
       success: true,
       eventsCount: events.length,
+      eventsProcessed: events.length,
       newOrders,
       updatedEvents
     });

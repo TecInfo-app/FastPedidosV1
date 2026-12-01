@@ -3568,11 +3568,11 @@
 
     let _syncKdsOrdersTimer = null;
     window.clearPendingKdsSyncTimer = () => clearTimeout(_syncKdsOrdersTimer);
-    function syncKdsOrdersStateToFirebase(tenantId) {
+    function syncKdsOrdersStateToFirebase(tenantId, immediate = false) {
       if (!tenantId || !window.firebaseDb || !window.firebaseSetDoc) return;
       if (!window._cloudHydrated || !window._cloudHydrated.kdsOrders) return;
       clearTimeout(_syncKdsOrdersTimer);
-      _syncKdsOrdersTimer = setTimeout(() => {
+      const executeKdsSync = () => {
         try {
           if (!window._cloudHydrated || !window._cloudHydrated.kdsOrders) return;
           const activeOrders = deduplicateKdsOrdersList((orders || []).filter(o => !o.archived));
@@ -3588,10 +3588,15 @@
             }).catch(() => {});
           }
         } catch(e) {}
-      }, 900);
+      };
+      if (immediate) {
+        executeKdsSync();
+      } else {
+        _syncKdsOrdersTimer = setTimeout(executeKdsSync, 900);
+      }
     }
 
-    function saveOrders(skipFirebase = false) {
+    function saveOrders(skipFirebase = false, immediate = false) {
       orders = deduplicateKdsOrdersList(orders);
       const tenantId = getCurrentTenantId();
       const storageKey = getTenantStorageKey('orders');
@@ -3601,8 +3606,13 @@
       }
       if (!skipFirebase && tenantId && window.firebaseDb && window.firebaseSetDoc) {
         if (!window._pendingLocalOrderIds) window._pendingLocalOrderIds = new Set();
-        (orders || []).forEach(o => { if (o && o.id && !o.archived) window._pendingLocalOrderIds.add(String(o.id)); });
-        syncKdsOrdersStateToFirebase(tenantId);
+        (orders || []).forEach(o => {
+          if (o && !o.archived) {
+            if (o.id) window._pendingLocalOrderIds.add(String(o.id));
+            if (o.ifoodOrderId) window._pendingLocalOrderIds.add(String(o.ifoodOrderId));
+          }
+        });
+        syncKdsOrdersStateToFirebase(tenantId, immediate);
       }
     }
 
@@ -4081,7 +4091,7 @@
     }
 
     // --- REAL IFOOD API POLLING ---
-    async function pollIFoodOrders() {
+    async function pollIFoodOrders(forceManual = false) {
       // No Portal do Motoboy ou no Modo Lançamento (celulares/outros aparelhos), o motor de polling iFood NÃO roda (os pedidos vêm sincronizados via Firebase do PC Principal)
       const isPortalView = document.documentElement.classList.contains('in-portal-mode') || !document.getElementById('portal-motoboy-view')?.classList.contains('hidden');
       const isLaunchModeView = document.documentElement.classList.contains('in-launch-mode') ||
@@ -4090,6 +4100,12 @@
         localStorage.getItem('fast_pedidos_launch_mode') === '1';
       if (isPortalView || isLaunchModeView) return;
       if (!apiCredentials.clientId || !apiCredentials.clientSecret) return;
+      // Só consulta o iFood após hidratar a nuvem (garante knownOrderIds completo e impede que o 1º snapshot apague pedidos recém-baixados)
+      if (!forceManual && (!window._cloudHydrated || !window._cloudHydrated.kdsOrders)) return;
+      // Trava de liderança: apenas 1 aba/dispositivo consulta a fila destrutiva do iFood por vez (evita roubar eventos entre abas/PCs/Servidor Dedicado)
+      if (typeof window.canThisInstancePollIFood === 'function' && !window.canThisInstancePollIFood(forceManual)) {
+        return;
+      }
       if (isPollingIFood) return;
       isPollingIFood = true;
 
@@ -4115,8 +4131,12 @@
         const merchantIdArray = Array.from(merchantIdSet);
         const combinedMerchantIds = merchantIdArray.join(',');
 
-        // Coleta todos os IDs de pedidos locais para informar ao backend/worker quais já temos
-        const knownOrderIds = orders.map(o => o.ifoodOrderId || o.id).filter(Boolean);
+        // Coleta apenas UUIDs/IDs válidos (>= 8 chars) para evitar falso-positivo no .endsWith do worker
+        const knownOrderIds = Array.from(new Set(
+          (orders || [])
+            .map(o => String(o?.ifoodOrderId || o?.id || '').trim())
+            .filter(id => id.length >= 8)
+        ));
 
         const response = await fetch(`${getApiBaseUrl()}/api/ifood/poll`, {
           method: 'POST',
@@ -4146,10 +4166,10 @@
         }
 
         let updatedAny = false;
+        let addedCount = 0;
 
         // Process new incoming orders
         if (data.success && data.newOrders && data.newOrders.length > 0) {
-          let addedCount = 0;
           for (const newOrd of data.newOrders) {
             // Correção de Fuso Horário (Bypass Cloudflare/Worker UTC bugs)
             if (newOrd.timestamp) {
@@ -4158,16 +4178,9 @@
               newOrd.createdAt = new Date().toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
             }
 
-            // Match with configured store by merchantId or storeName
-            let matchedStore = null;
-            if (newOrd.merchantId && Array.isArray(storesList)) {
-              matchedStore = storesList.find(s => s.merchantId && (s.merchantId.includes(newOrd.merchantId) || newOrd.merchantId.includes(s.merchantId)));
-            }
-            if (!matchedStore && newOrd.storeName && Array.isArray(storesList)) {
-              matchedStore = storesList.find(s => s.name && s.name.toLowerCase() === newOrd.storeName.toLowerCase());
-            }
-
-            if (matchedStore) {
+            // Match com as lojas cadastradas (Cia do Chopp, Cia de Sanduíches, etc.)
+            const matchedStore = typeof getStoreForIFoodOrder === 'function' ? getStoreForIFoodOrder(newOrd) : null;
+            if (matchedStore && matchedStore.name) {
               newOrd.storeName = matchedStore.name;
             } else if (!newOrd.storeName) {
               newOrd.storeName = (activeStore && activeStore.name) || apiCredentials.storeName || 'Loja Principal';
@@ -4213,7 +4226,7 @@
         // Process status updates from iFood (e.g. cancellation requested / confirmed, driver updates)
         if (data.success && data.updatedEvents && data.updatedEvents.length > 0) {
           for (const upd of data.updatedEvents) {
-            const target = orders.find(o => o.ifoodOrderId === upd.ifoodOrderId || (o.displayId && o.displayId === upd.displayId));
+            const target = orders.find(o => isSameKdsOrder(o, upd) || (upd.ifoodOrderId && o.ifoodOrderId === upd.ifoodOrderId));
             if (target) {
               if (upd.driverEvent) {
                 if (upd.driverEvent === 'ASSIGNED') {
@@ -4228,11 +4241,9 @@
               }
 
               if (upd.newStatus && target.status !== upd.newStatus) {
-                // Previne regressão ou saltos indevidos
                 const isLocalConcluded = target.status === 'concluido';
                 const isLocalDispatched = target.status === 'despachado';
                 const isIncomingConfirm = upd.newStatus === 'confirmado' || upd.newStatus === 'novo';
-                // Previne que pedido em preparo/confirmado pule direto para concluído sem passar por despacho
                 const isDirectJumpToConcluded = (target.status === 'confirmado' || target.status === 'novo' || target.status === 'preparando') && upd.newStatus === 'concluido';
 
                 if (!(isLocalConcluded && isIncomingConfirm) && !(isLocalDispatched && isIncomingConfirm) && !isDirectJumpToConcluded) {
@@ -4257,7 +4268,8 @@
         }
 
         if (updatedAny) {
-          saveOrders();
+          // Salva IMEDIATAMENTE na nuvem quando houver pedidos novos (evita perda após ACK no iFood)
+          saveOrders(false, addedCount > 0);
           renderKanban();
         }
 
@@ -10314,6 +10326,9 @@
         showToast('Busca Local Ativada', 'Esta tela voltará a consultar a API do iFood a cada 2.5s.', 'info');
       } else {
         localStorage.setItem('fast_pedidos_disable_local_polling', '1');
+        if (typeof window.releaseIFoodPollingLease === 'function') {
+          window.releaseIFoodPollingLease();
+        }
         if (statusText) {
           statusText.textContent = 'Pausado (usando Servidor Dedicado)';
           statusText.className = 'text-[11px] font-bold text-amber-400';
@@ -10771,7 +10786,7 @@
             openDrawer('tab-config-api');
             showToast('Configuração Necessária', 'Configure o Client ID e Client Secret para consultar a API real do iFood.', 'warning');
           } else {
-            pollIFoodOrders();
+            pollIFoodOrders(true);
             showToast('Buscando Pedidos iFood', 'Consultando eventos do iFood Developer...', 'info');
           }
         });
@@ -10909,7 +10924,106 @@
       let unsubOrders = null;
       let unsubMotoboys = null;
       let unsubSettings = null;
+      let unsubPollingLeader = null;
       let currentSyncTenantId = '';
+
+      // Eleição de Líder para Polling iFood (evita duas abas/PCs disputarem a fila destrutiva do iFood)
+      let myPollerInstanceId = sessionStorage.getItem('fast_pedidos_poller_id');
+      if (!myPollerInstanceId) {
+        myPollerInstanceId = `kds_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+        sessionStorage.setItem('fast_pedidos_poller_id', myPollerInstanceId);
+      }
+      let remotePollingLease = null;
+      let lastCloudLeaseWriteAt = 0;
+      let _loggedOtherPollerId = '';
+      const POLLER_CLOUD_TTL_MS = 32000;
+      const POLLER_CLOUD_RENEW_MS = 18000;
+      const POLLER_LOCAL_TTL_MS = 6000;
+
+      function canThisInstancePollIFood(forceManual = false) {
+        if (forceManual) return true;
+        const tenantId = currentSyncTenantId || (typeof window.getCurrentTenantId === 'function' ? window.getCurrentTenantId() : '');
+        if (!tenantId) return false;
+        const now = Date.now();
+
+        // 1. Trava instantânea entre abas no mesmo navegador (custo zero no Firestore)
+        const localLeaseKey = `fast_pedidos_local_poller_${tenantId}`;
+        try {
+          const rawLocal = localStorage.getItem(localLeaseKey);
+          if (rawLocal) {
+            const parsed = JSON.parse(rawLocal);
+            if (parsed && parsed.holderId && parsed.holderId !== myPollerInstanceId && parsed.expiresAt > now) {
+              if (_loggedOtherPollerId !== parsed.holderId) {
+                _loggedOtherPollerId = parsed.holderId;
+                console.info(`🛡️ [iFood Sync]: Outra aba neste navegador (${parsed.label || parsed.role}) já está capturando os pedidos iFood.`);
+              }
+              return false;
+            }
+          }
+        } catch (e) {}
+
+        // 2. Trava entre dispositivos/origens diferentes via Firestore (ex: AI Studio vs GitHub Pages vs Servidor Dedicado)
+        if (remotePollingLease && remotePollingLease.holderId && remotePollingLease.holderId !== myPollerInstanceId && remotePollingLease.expiresAt > now) {
+          if (_loggedOtherPollerId !== remotePollingLease.holderId) {
+            _loggedOtherPollerId = remotePollingLease.holderId;
+            console.info(`🛡️ [iFood Sync]: Outro dispositivo/janela (${remotePollingLease.label || remotePollingLease.role}) está ativo recebendo os pedidos do iFood via nuvem.`);
+          }
+          return false;
+        }
+
+        _loggedOtherPollerId = '';
+        const leaseObj = {
+          holderId: myPollerInstanceId,
+          role: 'kds',
+          label: `${window.location.hostname || 'Painel KDS'}`,
+          updatedAt: now,
+          expiresAt: now + POLLER_LOCAL_TTL_MS
+        };
+        try {
+          localStorage.setItem(localLeaseKey, JSON.stringify(leaseObj));
+        } catch (e) {}
+
+        // Renova trava na nuvem apenas a cada 18s (baixo consumo de escritas)
+        if (!window.firebaseQuotaExceeded && db && (now - lastCloudLeaseWriteAt > POLLER_CLOUD_RENEW_MS || !remotePollingLease || remotePollingLease.holderId !== myPollerInstanceId || remotePollingLease.expiresAt <= now + 8000)) {
+          lastCloudLeaseWriteAt = now;
+          const cloudPayload = {
+            holderId: myPollerInstanceId,
+            role: 'kds',
+            label: `${window.location.hostname || 'Painel KDS'}`,
+            updatedAt: now,
+            expiresAt: now + POLLER_CLOUD_TTL_MS
+          };
+          remotePollingLease = cloudPayload;
+          window.firebaseSetDoc(doc(db, "stores", tenantId, "state", "polling_leader"), cloudPayload, { merge: true }).catch(() => {});
+        }
+        return true;
+      }
+      window.canThisInstancePollIFood = canThisInstancePollIFood;
+
+      function releaseIFoodPollingLease() {
+        const tenantId = currentSyncTenantId || (typeof window.getCurrentTenantId === 'function' ? window.getCurrentTenantId() : '');
+        if (!tenantId) return;
+        const localLeaseKey = `fast_pedidos_local_poller_${tenantId}`;
+        try {
+          const rawLocal = localStorage.getItem(localLeaseKey);
+          if (rawLocal) {
+            const parsed = JSON.parse(rawLocal);
+            if (parsed && parsed.holderId === myPollerInstanceId) {
+              localStorage.removeItem(localLeaseKey);
+            }
+          }
+        } catch (e) {}
+        if (remotePollingLease && remotePollingLease.holderId === myPollerInstanceId && db && !window.firebaseQuotaExceeded) {
+          window.firebaseSetDoc(doc(db, "stores", tenantId, "state", "polling_leader"), {
+            holderId: myPollerInstanceId,
+            role: 'kds',
+            expiresAt: 0,
+            updatedAt: Date.now()
+          }, { merge: true }).catch(() => {});
+        }
+      }
+      window.releaseIFoodPollingLease = releaseIFoodPollingLease;
+      window.addEventListener('pagehide', releaseIFoodPollingLease);
 
       function resetCloudHydrationState() {
         window._cloudHydrated = {
@@ -10929,10 +11043,13 @@
       }
 
       function detachTenantSync() {
+        releaseIFoodPollingLease();
         if (unsubMotoboyOrders) { unsubMotoboyOrders(); unsubMotoboyOrders = null; }
         if (unsubOrders) { unsubOrders(); unsubOrders = null; }
         if (unsubMotoboys) { unsubMotoboys(); unsubMotoboys = null; }
         if (unsubSettings) { unsubSettings(); unsubSettings = null; }
+        if (unsubPollingLeader) { unsubPollingLeader(); unsubPollingLeader = null; }
+        remotePollingLease = null;
         currentSyncTenantId = '';
         resetCloudHydrationState();
         console.log("🔥 [Firebase]: Listeners da loja desconectados.");
@@ -11300,31 +11417,37 @@
             }
 
             if (!fromCache && window._pendingLocalOrderIds) {
-              remoteOrders.forEach(o => window._pendingLocalOrderIds.delete(String(o.id)));
-            }
-
-            if (window._cloudHydrated.kdsOrders) {
-              const currentLocalKds = (typeof window.getOrders === 'function' ? window.getOrders() : window.orders) || [];
-              const pendingKdsSet = window._pendingLocalOrderIds || new Set();
-
-              currentLocalKds.forEach(localOrd => {
-                if (!localOrd || !localOrd.id || localOrd.archived || removedKdsSet.has(String(localOrd.id))) return;
-                const sId = String(localOrd.id);
-                const matchIdx = remoteOrders.findIndex(r =>
-                  typeof window.isSameKdsOrder === 'function' ? window.isSameKdsOrder(r, localOrd) : String(r.id) === sId
-                );
-                if (matchIdx === -1) {
-                  if (pendingKdsSet.has(sId)) {
-                    remoteOrders.push(localOrd);
-                  }
-                } else {
-                  // Preserva status mais avançado (ex.: despachado/ifoodDispatched local que ainda não subiu) e distância válida
-                  if (typeof window.mergeKdsOrderRecords === 'function') {
-                    remoteOrders[matchIdx] = window.mergeKdsOrderRecords(remoteOrders[matchIdx], localOrd);
-                  }
-                }
+              remoteOrders.forEach(o => {
+                if (o.id) window._pendingLocalOrderIds.delete(String(o.id));
+                if (o.ifoodOrderId) window._pendingLocalOrderIds.delete(String(o.ifoodOrderId));
               });
             }
+
+            const currentLocalKds = (typeof window.getOrders === 'function' ? window.getOrders() : window.orders) || [];
+            const pendingKdsSet = window._pendingLocalOrderIds || new Set();
+            const isCloudHydratedNow = Boolean(window._cloudHydrated && window._cloudHydrated.kdsOrders);
+
+            currentLocalKds.forEach(localOrd => {
+              if (!localOrd || !localOrd.id || localOrd.archived || removedKdsSet.has(String(localOrd.id))) return;
+              const sId = String(localOrd.id);
+              const sIfoodId = localOrd.ifoodOrderId ? String(localOrd.ifoodOrderId) : '';
+              const isCreatedInSession = pendingKdsSet.has(sId) || (sIfoodId && pendingKdsSet.has(sIfoodId));
+              // Só mescla se já hidratou OU se foi criado/capturado NESTA sessão ao vivo
+              if (!isCloudHydratedNow && !isCreatedInSession) return;
+
+              const matchIdx = remoteOrders.findIndex(r =>
+                typeof window.isSameKdsOrder === 'function' ? window.isSameKdsOrder(r, localOrd) : String(r.id) === sId
+              );
+              if (matchIdx === -1) {
+                if (isCreatedInSession) {
+                  remoteOrders.push(localOrd);
+                }
+              } else {
+                if (typeof window.mergeKdsOrderRecords === 'function') {
+                  remoteOrders[matchIdx] = window.mergeKdsOrderRecords(remoteOrders[matchIdx], localOrd);
+                }
+              }
+            });
 
             if (typeof window.deduplicateKdsOrdersList === 'function') {
               remoteOrders = window.deduplicateKdsOrdersList(remoteOrders);
@@ -11402,7 +11525,7 @@
             }
 
             if (!fromCache && window._pendingLocalOrderIds && window._pendingLocalOrderIds.size > 0 && typeof syncKdsOrdersStateToFirebase === 'function') {
-              syncKdsOrdersStateToFirebase(tenantId);
+              syncKdsOrdersStateToFirebase(tenantId, true);
             }
           } else if (!fromCache && !docSnap.exists()) {
             window._cloudHydrated.kdsOrders = true;
@@ -11413,6 +11536,11 @@
             window.handleQuotaExceeded();
           }
         });
+
+        // 5. Trava de Liderança do Polling iFood (evita disputa entre Servidor Dedicado, AI Studio e GitHub Pages)
+        unsubPollingLeader = onSnapshot(doc(db, "stores", tenantId, "state", "polling_leader"), (docSnap) => {
+          remotePollingLease = docSnap.exists() ? docSnap.data() : null;
+        }, () => {});
       }
       window.initTenantSync = initTenantSync;
 

@@ -455,7 +455,19 @@
     let sessionOrdersReceived = 0;
     let unsubSettings = null;
     let unsubOrders = null;
+    let unsubPollingLeader = null;
     let wakeLockSentinel = null;
+    let _serviceHydrated = { settings: false, kdsOrders: false };
+    const _servicePendingOrderIds = new Set();
+    let _lastSaveInFlight = false;
+
+    let myServicePollerId = sessionStorage.getItem('fast_pedidos_service_poller_id');
+    if (!myServicePollerId) {
+      myServicePollerId = `svc_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+      sessionStorage.setItem('fast_pedidos_service_poller_id', myServicePollerId);
+    }
+    let remotePollingLease = null;
+    let lastCloudLeaseWriteAt = 0;
 
     // Estado da API iFood
     let apiCredentials = {
@@ -737,7 +749,10 @@
       if (aId && bId && aId === bId) return true;
       const aDisp = a.displayId ? String(a.displayId).trim().replace(/^0+/, '') : '';
       const bDisp = b.displayId ? String(b.displayId).trim().replace(/^0+/, '') : '';
-      if (aDisp && bDisp && aDisp === bDisp) return true;
+      if (aDisp && bDisp && aDisp === bDisp) {
+        const tsDiff = Math.abs((Number(a.timestamp) || 0) - (Number(b.timestamp) || 0));
+        if (!a.timestamp || !b.timestamp || tsDiff < 12 * 3600 * 1000) return true;
+      }
       return false;
     }
 
@@ -788,13 +803,125 @@
       return out;
     }
 
+    const pendingServiceSilentFetches = new Set();
+
+    function canServicePollIFood(forceManual = false) {
+      if (forceManual) return true;
+      if (!currentTenantId) return false;
+      const now = Date.now();
+
+      // Servidor Dedicado tem prioridade sobre abas KDS comuns; só recua se OUTRO Servidor Dedicado já estiver ativo
+      if (remotePollingLease && remotePollingLease.holderId && remotePollingLease.holderId !== myServicePollerId && remotePollingLease.role === 'service' && remotePollingLease.expiresAt > now) {
+        return false;
+      }
+
+      const localLeaseKey = `fast_pedidos_local_poller_${currentTenantId}`;
+      try {
+        localStorage.setItem(localLeaseKey, JSON.stringify({
+          holderId: myServicePollerId,
+          role: 'service',
+          label: 'Servidor Dedicado 24h',
+          updatedAt: now,
+          expiresAt: now + 6000
+        }));
+      } catch (e) {}
+
+      if (db && (now - lastCloudLeaseWriteAt > 18000 || !remotePollingLease || remotePollingLease.holderId !== myServicePollerId || remotePollingLease.expiresAt <= now + 8000)) {
+        lastCloudLeaseWriteAt = now;
+        const payload = {
+          holderId: myServicePollerId,
+          role: 'service',
+          label: 'Servidor Dedicado 24h',
+          updatedAt: now,
+          expiresAt: now + 32000
+        };
+        remotePollingLease = payload;
+        setDoc(doc(db, "stores", currentTenantId, "state", "polling_leader"), payload, { merge: true }).catch(() => {});
+      }
+      return true;
+    }
+
+    function releaseServicePollingLease() {
+      if (!currentTenantId) return;
+      try {
+        const localLeaseKey = `fast_pedidos_local_poller_${currentTenantId}`;
+        const raw = localStorage.getItem(localLeaseKey);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && parsed.holderId === myServicePollerId) localStorage.removeItem(localLeaseKey);
+        }
+      } catch (e) {}
+      if (db && remotePollingLease && remotePollingLease.holderId === myServicePollerId) {
+        setDoc(doc(db, "stores", currentTenantId, "state", "polling_leader"), {
+          holderId: myServicePollerId,
+          role: 'service',
+          expiresAt: 0,
+          updatedAt: Date.now()
+        }, { merge: true }).catch(() => {});
+      }
+    }
+    window.addEventListener('pagehide', releaseServicePollingLease);
+
+    async function fetchOrderSilentlyService(orderId) {
+      if (!orderId || !apiCredentials.clientId || !apiCredentials.clientSecret) return;
+      const cleanId = String(orderId).replace(/^#IF-/, '').trim();
+      if (!cleanId || pendingServiceSilentFetches.has(cleanId)) return;
+      pendingServiceSilentFetches.add(cleanId);
+
+      try {
+        const res = await fetch(`${getApiBaseUrl()}/api/ifood/fetch-order-by-id`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            orderId: cleanId,
+            clientId: apiCredentials.clientId,
+            clientSecret: apiCredentials.clientSecret,
+            merchantId: apiCredentials.merchantId
+          })
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (data && data.success && data.order) {
+          const newOrd = data.order;
+          normalizeStoreNameFromStoresList(newOrd);
+          if (newOrd.status === 'novo') newOrd.status = 'confirmado';
+          await resolveDistanceForOrder(newOrd);
+          if (newOrd.distanceKm) {
+            const fee = findFeeByDistanceKm(newOrd.distanceKm);
+            if (fee) {
+              newOrd.deliveryFee = fee.value;
+              newOrd.feeName = fee.name;
+            }
+          }
+          const idx = orders.findIndex(o => isSameOrderRecord(o, newOrd));
+          if (idx === -1) {
+            orders.unshift(newOrd);
+            sessionOrdersReceived++;
+            if (newOrd.id) _servicePendingOrderIds.add(String(newOrd.id));
+            if (newOrd.ifoodOrderId) _servicePendingOrderIds.add(String(newOrd.ifoodOrderId));
+            addLog('NEW_ORDER', `Pedido iFood recuperado #${newOrd.id || newOrd.displayId} - ${newOrd.customerName || 'Cliente'}`);
+          } else {
+            orders[idx] = mergeOrderPair(orders[idx], newOrd);
+          }
+          orders = deduplicateOrdersList(orders);
+          updateMetricsUI();
+          await saveOrdersToFirebase();
+        }
+      } catch (e) {
+      } finally {
+        setTimeout(() => pendingServiceSilentFetches.delete(cleanId), 20000);
+      }
+    }
+
     // --- POLLING CONTÍNUO IFOOD ---
-    async function executeIFoodPoll() {
-      if (!isServiceActive) return;
+    async function executeIFoodPoll(forceManual = false) {
+      if (!isServiceActive && !forceManual) return;
       if (!apiCredentials.clientId || !apiCredentials.clientSecret) {
         addLog('WARN', 'Credenciais iFood ausentes na loja atual. Configure na tela principal.');
         return;
       }
+      if (!forceManual && !_serviceHydrated.kdsOrders) return;
+      if (!canServicePollIFood(forceManual)) return;
       if (isPolling) return;
       isPolling = true;
 
@@ -819,7 +946,11 @@
 
         const merchantIdArray = Array.from(merchantIdSet);
         const combinedMerchantIds = merchantIdArray.join(',');
-        const knownOrderIds = (orders || []).map(o => o.ifoodOrderId || o.id).filter(Boolean);
+        const knownOrderIds = Array.from(new Set(
+          (orders || [])
+            .map(o => String(o?.ifoodOrderId || o?.id || '').trim())
+            .filter(id => id.length >= 8)
+        ));
 
         const response = await fetch(`${getApiBaseUrl()}/api/ifood/poll`, {
           method: 'POST',
@@ -841,19 +972,20 @@
         }
 
         const data = await response.json();
-
-        if (data.eventsProcessed && data.eventsProcessed > 0) {
-          addLog('POLL', `${data.eventsProcessed} evento(s) iFood processado(s).`);
+        const evtTotal = data.eventsCount || data.eventsProcessed || 0;
+        if (evtTotal > 0) {
+          addLog('POLL', `${evtTotal} evento(s) iFood processado(s).`);
         }
 
         let hasNewOrders = false;
+        let hasUpdates = false;
 
         if (data.success && Array.isArray(data.newOrders) && data.newOrders.length > 0) {
           for (const newOrd of data.newOrders) {
             normalizeStoreNameFromStoresList(newOrd);
+            if (newOrd.status === 'novo') newOrd.status = 'confirmado';
             const initialIdx = orders.findIndex(o => isSameOrderRecord(o, newOrd));
             if (initialIdx === -1) {
-              // Resolve KM e taxa para o novo pedido antes de inserir
               await resolveDistanceForOrder(newOrd);
               if (newOrd.distanceKm) {
                 const fee = findFeeByDistanceKm(newOrd.distanceKm);
@@ -869,33 +1001,52 @@
                 orders.unshift(newOrd);
                 sessionOrdersReceived++;
                 hasNewOrders = true;
+                if (newOrd.id) _servicePendingOrderIds.add(String(newOrd.id));
+                if (newOrd.ifoodOrderId) _servicePendingOrderIds.add(String(newOrd.ifoodOrderId));
                 const kmText = newOrd.distanceKm ? ` (${newOrd.distanceKm} km)` : '';
                 addLog('NEW_ORDER', `Novo Pedido iFood #${newOrd.id || newOrd.displayId} - ${newOrd.customerName || 'Cliente'}${kmText}`);
               } else {
                 orders[postAwaitIdx] = mergeOrderPair(orders[postAwaitIdx], newOrd);
-                hasNewOrders = true;
+                hasUpdates = true;
               }
             }
           }
         }
 
-        // Se houver atualizações de status nos pedidos existentes
-        if (data.success && Array.isArray(data.updatedOrders) && data.updatedOrders.length > 0) {
-          data.updatedOrders.forEach(upd => {
-            const target = orders.find(o => isSameOrderRecord(o, upd));
-            if (target && upd.status && (KDS_STATUS_RANK[upd.status] || 0) > (KDS_STATUS_RANK[target.status] || 0)) {
-              target.status = upd.status;
-              hasNewOrders = true;
-              addLog('INFO', `Pedido #${target.id || target.displayId} status &rarr; ${upd.status.toUpperCase()}`);
+        // Processa updatedEvents (status e eventos de entregador iFood)
+        const eventsList = Array.isArray(data.updatedEvents) ? data.updatedEvents : (Array.isArray(data.updatedOrders) ? data.updatedOrders : []);
+        if (data.success && eventsList.length > 0) {
+          for (const upd of eventsList) {
+            const target = orders.find(o => isSameOrderRecord(o, upd) || (upd.ifoodOrderId && o.ifoodOrderId === upd.ifoodOrderId));
+            const nextStatus = upd.newStatus || upd.status;
+            if (target) {
+              if (nextStatus && (KDS_STATUS_RANK[nextStatus] || 0) > (KDS_STATUS_RANK[target.status] || 0)) {
+                target.status = nextStatus;
+                hasUpdates = true;
+                addLog('INFO', `Pedido #${target.id || target.displayId} status → ${nextStatus.toUpperCase()}`);
+              }
+              if (upd.driverEvent === 'ASSIGNED') {
+                target.ifoodDriverStatus = 'ASSIGNED';
+                target.driverName = upd.driverName || 'Entregador iFood';
+                hasUpdates = true;
+              } else if (upd.driverEvent === 'ARRIVED') {
+                target.ifoodDriverStatus = 'ARRIVED_AT_ORIGIN';
+                hasUpdates = true;
+              } else if (upd.driverStatus) {
+                target.ifoodDriverStatus = upd.driverStatus;
+                hasUpdates = true;
+              }
+            } else if (upd.ifoodOrderId) {
+              fetchOrderSilentlyService(upd.ifoodOrderId);
             }
-          });
+          }
         }
 
-        if (hasNewOrders) {
+        if (hasNewOrders || hasUpdates) {
           orders = deduplicateOrdersList(orders);
-          playNewOrderChime();
+          if (hasNewOrders) playNewOrderChime();
           updateMetricsUI();
-          saveOrdersToFirebase();
+          await saveOrdersToFirebase();
         }
 
       } catch (err) {
@@ -914,9 +1065,14 @@
 
     // Salva estado de pedidos no Firestore
     async function saveOrdersToFirebase() {
-      if (!currentTenantId || !db) return;
+      if (!currentTenantId || !db || !_serviceHydrated.kdsOrders) return;
+      _lastSaveInFlight = true;
       try {
         const activeOrders = deduplicateOrdersList((orders || []).filter(o => !o.archived));
+        activeOrders.forEach(o => {
+          if (o.id) _servicePendingOrderIds.add(String(o.id));
+          if (o.ifoodOrderId) _servicePendingOrderIds.add(String(o.ifoodOrderId));
+        });
         await setDoc(doc(db, "stores", currentTenantId, "state", "kds_orders"), {
           orders: activeOrders,
           updatedAt: Date.now(),
@@ -926,6 +1082,8 @@
         addLog('SUCCESS', `Sincronizado no Firebase (${activeOrders.length} pedidos ativos).`);
       } catch (e) {
         addLog('WARN', 'Falha ao sincronizar pedidos no Firebase: ' + e.message);
+      } finally {
+        _lastSaveInFlight = false;
       }
     }
 
@@ -949,6 +1107,7 @@
         addLog('SUCCESS', 'Serviço de recepção iniciado.');
         executeIFoodPoll();
       } else {
+        releaseServicePollingLease();
         if (btn) btn.className = 'px-3.5 py-1.5 rounded-xl font-bold text-xs flex items-center gap-2 transition cursor-pointer shadow bg-rose-600 hover:bg-rose-500 text-white active:scale-95';
         if (label) label.textContent = 'Pausado';
         if (card) { card.className = 'p-5 sm:p-6 rounded-3xl bg-slate-900 border border-rose-500/40 relative overflow-hidden'; }
@@ -962,7 +1121,7 @@
 
     function triggerManualPollNow() {
       addLog('INFO', 'Busca manual disparada.');
-      executeIFoodPoll();
+      executeIFoodPoll(true);
     }
     window.triggerManualPollNow = triggerManualPollNow;
 
@@ -1004,9 +1163,13 @@
 
       if (unsubSettings) unsubSettings();
       if (unsubOrders) unsubOrders();
+      if (unsubPollingLeader) unsubPollingLeader();
+      _serviceHydrated = { settings: false, kdsOrders: false };
+      remotePollingLease = null;
 
       // 1. Escuta configurações e credenciais
       unsubSettings = onSnapshot(doc(db, "stores", tenantId, "config", "settings"), (snap) => {
+        _serviceHydrated.settings = true;
         if (snap.exists()) {
           const data = snap.data();
           if (data) {
@@ -1043,22 +1206,52 @@
         }
       }, (err) => addLog('WARN', 'Erro sync settings: ' + err.message));
 
-      // 2. Escuta pedidos existentes
-      unsubOrders = onSnapshot(doc(db, "stores", tenantId, "state", "kds_orders"), (snap) => {
+      // 2. Escuta pedidos existentes (preservando pedidos recém-capturados nesta sessão)
+      unsubOrders = onSnapshot(doc(db, "stores", tenantId, "state", "kds_orders"), { includeMetadataChanges: true }, (snap) => {
+        const fromCache = Boolean(snap.metadata && snap.metadata.fromCache);
+        const wasHydrated = _serviceHydrated.kdsOrders;
+        let remoteList = [];
         if (snap.exists()) {
           const data = snap.data();
           if (data && Array.isArray(data.orders)) {
-            orders = deduplicateOrdersList(data.orders.filter(o => !o.archived));
+            remoteList = deduplicateOrdersList(data.orders.filter(o => !o.archived));
+          }
+        }
+        if (!fromCache) {
+          remoteList.forEach(o => {
+            if (o.id) _servicePendingOrderIds.delete(String(o.id));
+            if (o.ifoodOrderId) _servicePendingOrderIds.delete(String(o.ifoodOrderId));
+          });
+        }
+        const mergedList = [...remoteList];
+        (orders || []).forEach(localOrd => {
+          if (!localOrd || !localOrd.id || localOrd.archived) return;
+          const isPending = _servicePendingOrderIds.has(String(localOrd.id)) || (localOrd.ifoodOrderId && _servicePendingOrderIds.has(String(localOrd.ifoodOrderId)));
+          if (!wasHydrated && !isPending) return;
+          const idx = mergedList.findIndex(r => isSameOrderRecord(r, localOrd));
+          if (idx === -1) {
+            if (isPending) mergedList.push(localOrd);
+          } else {
+            mergedList[idx] = mergeOrderPair(mergedList[idx], localOrd);
+          }
+        });
+        orders = deduplicateOrdersList(mergedList);
+        if (!fromCache) {
+          _serviceHydrated.kdsOrders = true;
+          if (!wasHydrated) {
+            executeIFoodPoll();
           }
         }
       }, (err) => addLog('WARN', 'Erro sync orders: ' + err.message));
 
-      // Inicia o loop de polling contínuo a cada 2.5s
+      // 3. Trava de liderança do polling iFood
+      unsubPollingLeader = onSnapshot(doc(db, "stores", tenantId, "state", "polling_leader"), (snap) => {
+        remotePollingLease = snap.exists() ? snap.data() : null;
+      }, () => {});
+
+      // Inicia o loop de polling contínuo a cada 2.5s (executa após hidratação inicial do kds_orders)
       if (pollIntervalTimer) clearInterval(pollIntervalTimer);
       pollIntervalTimer = setInterval(executeIFoodPoll, 2500);
-
-      // Executa o primeiro poll imediatamente
-      executeIFoodPoll();
 
       closeStoreModal();
     }
