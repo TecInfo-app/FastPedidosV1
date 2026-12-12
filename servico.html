@@ -553,9 +553,35 @@
     }
 
     // --- ÁUDIO NOTIFICAÇÃO ---
+    let _serviceAudioCtx = null;
+    let _serviceAudioUnlocked = false;
+    function getServiceAudioContext() {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return null;
+      if (!_serviceAudioCtx || _serviceAudioCtx.state === 'closed') {
+        _serviceAudioCtx = new AC();
+      }
+      return _serviceAudioCtx;
+    }
+    ['pointerdown', 'keydown', 'touchstart'].forEach(evtName => {
+      document.addEventListener(evtName, () => {
+        _serviceAudioUnlocked = true;
+        try {
+          const ctx = getServiceAudioContext();
+          if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+        } catch (e) {}
+      }, { passive: true });
+    });
+
     function playNewOrderChime() {
       try {
-        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        if (!_serviceAudioUnlocked) return;
+        const audioCtx = getServiceAudioContext();
+        if (!audioCtx) return;
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().catch(() => {});
+          if (audioCtx.state === 'suspended') return;
+        }
         const now = audioCtx.currentTime;
 
         const playTone = (freq, start, duration) => {
@@ -782,8 +808,11 @@
       const merged = {
         ...secondary,
         ...primary,
-        assignedMotoboyId: primary.assignedMotoboyId || secondary.assignedMotoboyId,
-        dispatchedAt: primary.dispatchedAt || secondary.dispatchedAt,
+        id: primary.id || secondary.id || null,
+        displayId: primary.displayId || secondary.displayId || null,
+        ifoodOrderId: primary.ifoodOrderId || secondary.ifoodOrderId || null,
+        assignedMotoboyId: primary.assignedMotoboyId || secondary.assignedMotoboyId || null,
+        dispatchedAt: primary.dispatchedAt || secondary.dispatchedAt || null,
         ifoodDispatched: Boolean(primary.ifoodDispatched || secondary.ifoodDispatched),
         needsIFoodDispatch: Boolean((primary.needsIFoodDispatch || secondary.needsIFoodDispatch) && !(primary.ifoodDispatched || secondary.ifoodDispatched))
       };
@@ -1068,7 +1097,9 @@
       if (!currentTenantId || !db || !_serviceHydrated.kdsOrders) return;
       _lastSaveInFlight = true;
       try {
-        const activeOrders = deduplicateOrdersList((orders || []).filter(o => !o.archived));
+        const rawActive = deduplicateOrdersList((orders || []).filter(o => !o.archived));
+        // Remove propriedades com valor undefined antes de gravar no Firestore
+        const activeOrders = JSON.parse(JSON.stringify(rawActive));
         activeOrders.forEach(o => {
           if (o.id) _servicePendingOrderIds.add(String(o.id));
           if (o.ifoodOrderId) _servicePendingOrderIds.add(String(o.ifoodOrderId));
@@ -1578,7 +1609,7 @@
     // Inicialização
     try {
       app = initializeApp(firebaseConfig);
-      db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+      db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true, ignoreUndefinedProperties: true });
 
       addLog('SUCCESS', 'Firebase Firestore inicializado com sucesso.');
 

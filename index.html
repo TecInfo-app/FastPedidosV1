@@ -3490,11 +3490,11 @@
       const merged = {
         ...secondary,
         ...primary,
-        id: primary.id || secondary.id,
-        displayId: primary.displayId || secondary.displayId,
-        ifoodOrderId: primary.ifoodOrderId || secondary.ifoodOrderId,
-        assignedMotoboyId: primary.assignedMotoboyId || secondary.assignedMotoboyId,
-        dispatchedAt: primary.dispatchedAt || secondary.dispatchedAt,
+        id: primary.id || secondary.id || null,
+        displayId: primary.displayId || secondary.displayId || null,
+        ifoodOrderId: primary.ifoodOrderId || secondary.ifoodOrderId || null,
+        assignedMotoboyId: primary.assignedMotoboyId || secondary.assignedMotoboyId || null,
+        dispatchedAt: primary.dispatchedAt || secondary.dispatchedAt || null,
         ifoodDispatched: Boolean(primary.ifoodDispatched || secondary.ifoodDispatched),
         needsIFoodDispatch: Boolean((primary.needsIFoodDispatch || secondary.needsIFoodDispatch) && !(primary.ifoodDispatched || secondary.ifoodDispatched)),
         phoneLocalizer: primary.phoneLocalizer || secondary.phoneLocalizer || '',
@@ -3575,7 +3575,8 @@
       const executeKdsSync = () => {
         try {
           if (!window._cloudHydrated || !window._cloudHydrated.kdsOrders) return;
-          const activeOrders = deduplicateKdsOrdersList((orders || []).filter(o => !o.archived));
+          const rawActive = deduplicateKdsOrdersList((orders || []).filter(o => !o.archived));
+          const activeOrders = JSON.parse(JSON.stringify(rawActive));
           const compareStr = JSON.stringify(activeOrders);
           if (window._firebaseLastStateSynced_kds !== compareStr) {
             const payload = {
@@ -10847,7 +10848,7 @@
 
     try {
       const app = initializeApp(firebaseConfig);
-      const db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+      const db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true, ignoreUndefinedProperties: true });
       const auth = getAuth(app);
 
       window.firebaseDb = db;

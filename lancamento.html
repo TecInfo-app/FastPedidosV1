@@ -1494,7 +1494,7 @@
 
     try {
       const app = initializeApp(firebaseConfig);
-      const db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true });
+      const db = initializeFirestore(app, { experimentalAutoDetectLongPolling: true, ignoreUndefinedProperties: true });
 
       window.firebaseDb = db;
       window.firebaseDoc = doc;
@@ -1502,7 +1502,7 @@
 
       window.saveKdsOrdersToFirebase = function() {
         if (!currentTenantId || !window.firebaseDb) return;
-        const activeOrders = (orders || []).filter(o => !o.archived);
+        const activeOrders = JSON.parse(JSON.stringify((orders || []).filter(o => !o.archived)));
         activeOrders.forEach(o => { if (o && o.id) window._launchPendingLocalOrderIds.add(String(o.id)); });
         if (!window._launchCloudHydrated.kdsOrders) return;
         setDoc(doc(db, "stores", currentTenantId, "state", "kds_orders"), {
